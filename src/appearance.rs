@@ -85,8 +85,7 @@ fn save(path: &Path, preference: ThemePreference) -> std::io::Result<()> {
         ThemePreference::Dark => b"dark\n",
         ThemePreference::System => b"system\n",
     })?;
-    file.persist(path).map_err(|e| e.error)?;
-    Ok(())
+    crate::settings::persist_preference(file, path)
 }
 pub fn configure(ctx: &egui::Context) {
     for theme in [Theme::Light, Theme::Dark] {

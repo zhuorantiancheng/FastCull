@@ -215,6 +215,9 @@ impl Plan {
         Ok(child)
     }
     pub fn tree(&self) -> Vec<Node> {
+        self.tree_excluding(&Default::default())
+    }
+    pub fn tree_excluding(&self, removed: &std::collections::BTreeSet<usize>) -> Vec<Node> {
         let mut rows: BTreeMap<PathBuf, (usize, usize)> = BTreeMap::new();
         for original in &self.sources {
             if let Some(parent) = original.parent() {
@@ -224,6 +227,9 @@ impl Plan {
             }
         }
         for i in 0..self.sources.len() {
+            if removed.contains(&i) {
+                continue;
+            }
             if let Some(parent) = self.effective_path(i).parent() {
                 rows.entry(parent.to_owned()).or_default().1 += 1;
                 for p in parent.ancestors().filter(|p| !p.as_os_str().is_empty()) {

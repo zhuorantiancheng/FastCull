@@ -2,6 +2,10 @@
 use crate::raw_preview::{LinearImage, Recipe, Settings, evaluate_scene};
 use eframe::egui::{self, Color32, Pos2, Stroke, Vec2};
 
+pub fn plot_height(ui: &egui::Ui) -> f32 {
+    (ui.ctx().content_rect().height() * 0.2 - 68.).clamp(64., 124.)
+}
+
 /// Reserve the original layout now; evaluate/paint after controls have settled.
 pub struct Slot {
     painter: egui::Painter,
@@ -63,11 +67,19 @@ impl Histogram {
                 }
             }
         }
+        // Hue/saturation mapping precedes every display adjustment. Cache
+        // just the transformed samples once per scene, never the full image.
+        let mut recipe = image.recipe.clone();
+        if let Some(map) = recipe.hue_sat.take() {
+            for sample in &mut samples {
+                *sample = map.apply(*sample);
+            }
+        }
         Self {
             samples,
             settings: None,
             bins: [[0; 256]; 4],
-            recipe: Some(image.recipe.clone()),
+            recipe: Some(recipe),
             provenance: None,
         }
     }
@@ -96,8 +108,10 @@ impl Histogram {
                 ui.weak("RGB · sRGB");
             });
         });
-        let (rect, response) =
-            ui.allocate_exact_size(Vec2::new(ui.available_width(), 124.), egui::Sense::hover());
+        let (rect, response) = ui.allocate_exact_size(
+            Vec2::new(ui.available_width(), plot_height(ui)),
+            egui::Sense::hover(),
+        );
         response.on_hover_text("当前本地显影预览的 RGB / 亮度分布（采样）；随调整更新。左右三角表示通道存在暗部 / 高光剪切。");
         ui.horizontal(|ui| {
             ui.weak("暗部");

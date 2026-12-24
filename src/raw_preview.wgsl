@@ -11,6 +11,7 @@ struct Params {
     display_info: vec4<f32>,
     extra_look_dims: vec4<f32>,
     hue_sat_dims: vec4<f32>,
+    packed_source: vec4<f32>,
 }
 @group(0) @binding(0) var image: texture_2d<f32>;
 @group(0) @binding(1) var<storage, read> curve: array<f32>;
@@ -35,35 +36,54 @@ fn decode_s(x: f32) -> f32 {
 }
 fn encode_rgb(x: vec3<f32>) -> vec3<f32> { return vec3<f32>(encode_s(x.r), encode_s(x.g), encode_s(x.b)); }
 fn decode_rgb(x: vec3<f32>) -> vec3<f32> { return vec3<f32>(decode_s(x.r), decode_s(x.g), decode_s(x.b)); }
-fn output_color(x: vec3<f32>) -> vec4<f32> {
+fn output_color(rgb: vec3<f32>, position: vec2<f32>) -> vec4<f32> {
+    // Interleaved gradient noise, fixed in screen space. One threshold for
+    // all channels keeps gray neutral. Dither in encoded units only at the
+    // display boundary, never in the linear scene, histogram or saved edits.
+    let phase = fract(dot(floor(position), vec2<f32>(0.06711056, 0.00583715)));
+    let noise = (fract(52.9829189 * phase) - 0.5) / 255.0;
+    let x = clamp(rgb + vec3<f32>(noise), vec3<f32>(0), vec3<f32>(1));
     // Egui normally uses an Unorm target. Compensate if the surface is sRGB.
     if p.display_info.y > 0.5 { return vec4<f32>(decode_rgb(x), 1); }
     return vec4<f32>(x, 1);
 }
+fn source_size() -> vec2<i32> {
+    if p.packed_source.x > 0. { return vec2<i32>(p.packed_source.xy); }
+    return vec2<i32>(textureDimensions(image));
+}
+fn source_texel(pos: vec2<i32>) -> vec3<f32> {
+    var xy = pos;
+    if p.packed_source.x > 0. {
+        let index = pos.y * i32(p.packed_source.x) + pos.x;
+        let width = i32(textureDimensions(image).x);
+        xy = vec2<i32>(index % width, index / width);
+    }
+    return textureLoad(image, xy, 0).rgb;
+}
 fn sample_raw(uv: vec2<f32>) -> vec3<f32> {
     // Explicit bilinear sampling supports RGBA32Float without requesting the
     // optional FLOAT32_FILTERABLE feature. Clamp exactly at texel edges.
-    let size = vec2<i32>(textureDimensions(image));
+    let size = source_size();
     let q = uv * vec2<f32>(size) - vec2<f32>(0.5);
     let a = vec2<i32>(floor(q));
     let f = fract(q);
     let lo = vec2<i32>(0); let hi = size - vec2<i32>(1);
-    let x0 = textureLoad(image, clamp(a, lo, hi), 0).rgb;
-    let x1 = textureLoad(image, clamp(a + vec2<i32>(1, 0), lo, hi), 0).rgb;
-    let x2 = textureLoad(image, clamp(a + vec2<i32>(0, 1), lo, hi), 0).rgb;
-    let x3 = textureLoad(image, clamp(a + vec2<i32>(1), lo, hi), 0).rgb;
+    let x0 = source_texel(clamp(a, lo, hi));
+    let x1 = source_texel(clamp(a + vec2<i32>(1, 0), lo, hi));
+    let x2 = source_texel(clamp(a + vec2<i32>(0, 1), lo, hi));
+    let x3 = source_texel(clamp(a + vec2<i32>(1), lo, hi));
     return mix(mix(x0, x1, f.x), mix(x2, x3, f.x), f.y);
 }
 fn sample_image(uv:vec2<f32>)->vec3<f32> {
     if(p.hue_sat_dims.x<1.) {return sample_raw(uv);}
-    let size=vec2<i32>(textureDimensions(image));let q=uv*vec2<f32>(size)-vec2<f32>(0.5);
+    let size=source_size();let q=uv*vec2<f32>(size)-vec2<f32>(0.5);
     let a=vec2<i32>(floor(q));let f=fract(q);
     var taps:array<vec3<f32>,4>;
     // Keep the tap count in uniforms so the driver does not inline four copies
     // of the nonlinear map at first pipeline compilation.
     for(var i=0u;i<min(u32(p.display_info.w),4u);i++) {
         let offset=vec2<i32>(i32(i&1u),i32(i>>1u));
-        taps[i]=hue_sat(textureLoad(image,clamp(a+offset,vec2<i32>(0),size-vec2<i32>(1)),0).rgb);
+        taps[i]=hue_sat(source_texel(clamp(a+offset,vec2<i32>(0),size-vec2<i32>(1))));
     }
     return mix(mix(taps[0],taps[1],f.x),mix(taps[2],taps[3],f.x),f.y);
 }
@@ -152,6 +172,15 @@ fn curve_value(input: f32) -> f32 {
     let i = min(u32(q),n-1u); let j = min(i+1u,n-1u);
     return mix(curve[i],curve[j],fract(q));
 }
+// Same channel shoulder as raw_preview::boost_channel and the histogram.
+fn boost_channel(v: f32, y: f32, gain: f32) -> f32 {
+    let delta = (v - y) * (gain - 1.0);
+    let room = select(v, 1.0 - v, delta > 0.0);
+    let excess = abs(delta) - 0.75 * room;
+    if gain <= 1.0 || room <= 0.0 || excess <= 0.0 { return v + delta; }
+    let knee = 0.25 * room;
+    return v + sign(delta) * (room - knee * knee / (knee + excess));
+}
 @fragment fn fs_scene(in: Vertex) -> @location(0) vec4<f32> {
     if any(in.uv < vec2<f32>(0)) || any(in.uv > vec2<f32>(1)) { return vec4<f32>(0,0,0,1); }
     var x = max(sample_image(in.uv) * p.wb_gain.w * p.wb_gain.xyz, vec3<f32>(0));
@@ -167,10 +196,10 @@ fn curve_value(input: f32) -> f32 {
     if hi-lo>1e-9 { x=vec3<f32>(low)+(x-vec3<f32>(lo))*(high-low)/(hi-lo); } else { x=vec3<f32>(high); }
     y=dot(x,weights); var sat=0.0; if high>1e-9 { sat=(high-low)/high; }
     let gain=max(0.0,1.0+p.chroma.y*(1.0-sat))*max(0.0,1.0+p.chroma.z);
-    x += (x-vec3<f32>(y))*(gain-1.0);
     x=vec3<f32>(dot(x,vec3<f32>(2.034075,-0.727334,-0.306741)),
         dot(x,vec3<f32>(-0.228813,1.231730,-0.002917)),dot(x,vec3<f32>(-0.008570,-0.153287,1.161857)));
-    return output_color(clamp(encode_rgb(clamp(x,vec3<f32>(0),vec3<f32>(1))),vec3<f32>(0),vec3<f32>(1)));
+    x = vec3<f32>(boost_channel(x.r,y,gain),boost_channel(x.g,y,gain),boost_channel(x.b,y,gain));
+    return output_color(encode_rgb(clamp(x,vec3<f32>(0),vec3<f32>(1))), in.position.xy);
 }
 @fragment fn fs_jpeg(in: Vertex) -> @location(0) vec4<f32> {
     if any(in.uv < vec2<f32>(0)) || any(in.uv > vec2<f32>(1)) { return vec4<f32>(0,0,0,1); }
@@ -181,5 +210,5 @@ fn curve_value(input: f32) -> f32 {
     y=dot(x,vec3<f32>(0.2126,0.7152,0.0722));
     let sat=max(x.r,max(x.g,x.b))-min(x.r,min(x.g,x.b));
     let gain=max(0.0,1.0+p.chroma.y*(1.0-sat))*max(0.0,1.0+p.chroma.z);
-    return output_color(clamp(vec3<f32>(y)+(x-vec3<f32>(y))*gain,vec3<f32>(0),vec3<f32>(1)));
+    return output_color(clamp(vec3<f32>(y)+(x-vec3<f32>(y))*gain,vec3<f32>(0),vec3<f32>(1)), in.position.xy);
 }

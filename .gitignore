@@ -16,6 +16,9 @@
 /lrplugins/FastCull.lrplugin/*.dylib
 /lrplugins/FastCull.lrplugin/FastCull.app/
 /lrplugins/FastCull.lrplugin/THIRD-PARTY-NOTICES.txt
+/lrplugins/FastCull.lrplugin/FastCull-backup-*/
+/lrplugins/FastCull.lrplugin/.fastcull-update.lock
+/lrplugins/FastCull.lrplugin/.fastcull-new-*/
 *.bak
 .DS_Store
 Thumbs.db

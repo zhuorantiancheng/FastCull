@@ -31,6 +31,7 @@ pub mod raw_profiles;
 pub mod raw_recipe;
 pub mod raw_sensor;
 pub mod raw_trace;
+pub mod recycle;
 pub mod relocating;
 pub mod session;
 pub mod state;

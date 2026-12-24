@@ -1,6 +1,9 @@
 use crate::arw::ArwInfo;
 use anyhow::{Context, Result, ensure};
-use fast_image_resize::{FilterType, PixelType, ResizeAlg, ResizeOptions, Resizer, images::Image};
+use fast_image_resize::{
+    FilterType, PixelType, ResizeAlg, ResizeOptions, Resizer,
+    images::{Image, ImageRef},
+};
 use std::path::Path;
 use zune_core::{bytestream::ZCursor, colorspace::ColorSpace, options::DecoderOptions};
 use zune_jpeg::JpegDecoder;
@@ -51,9 +54,7 @@ pub fn decode_level_with_geometry(
         if let Some(bitmap) = &info.bitmap_thumbnail {
             return crate::dng::decode_thumbnail(path, bitmap);
         }
-        // Only large-TIFF sources (Sony ARW and similar) have a separate small
-        // camera JPEG; JPEG files point thumbnail at the full image and native
-        // LibRaw sources leave the refs empty, so callers check availability.
+        // Only use a distinct camera icon, never the main JPEG.
         ensure!(
             info.thumbnail.len > 0 && info.thumbnail.offset != info.preview.offset,
             "没有可用的相机缩略图"
@@ -74,12 +75,29 @@ pub fn decode_level_with_geometry(
         return resize_level(pixels, level);
     }
     if info.raw_size.is_some() {
+        if info.preview.len > 0
+            && (level == Level::Thumb
+                || matches!(level, Level::Fit(edge)
+                if info.native_fit_edge(path).is_some_and(|size| size >= edge)))
+            && let Ok(p) = decode_jpeg(path, &info.preview, level, geometry)
+        {
+            return Ok(p);
+        }
         return crate::native_raw::decode_with_geometry(path, level, geometry);
     }
     let dng = crate::formats::is_dng(path);
     if dng && level == Level::Full {
-        // LibRaw checks the effective output area and actual JPEG dimensions:
-        // a reduced preview must never be presented as full sensor resolution.
+        // Avoid materializing JPEG XL sensor tiles just to extract an already
+        // full-size rendered JPEG. Publish geometry only after validation.
+        if let Some((jpeg, (w, h))) = crate::dng::full_preview(path)
+            && let Ok(bytes) = ArwInfo::read_jpeg(path, &jpeg)
+            && bytes.ends_with(&[0xff, 0xd9])
+            && let Ok(p) = decode_jpeg_bytes_with_geometry(&bytes, level, &mut |_| {})
+            && (p.width, p.height) == (w as usize, h as usize)
+        {
+            geometry([p.width, p.height]);
+            return Ok(p);
+        }
         return crate::native_raw::decode_with_geometry(path, level, geometry);
     }
     if crate::formats::is_jpeg(path) {
@@ -179,7 +197,7 @@ pub(crate) fn decode_jpeg_bytes_with_geometry(
         let tw = (w as f64 * ratio).round().max(1.) as u32;
         let th = (h as f64 * ratio).round().max(1.) as u32;
         if let Some(pixels) = crate::native_raw::scaled_jpeg(bytes, tw, th) {
-            return resize_to(pixels, tw, th, false);
+            return Ok(pixels);
         }
         // Missing/unsupported OS codec or malformed JPEG: keep the existing
         // bounded Rust decoder as the authoritative fallback.
@@ -218,17 +236,53 @@ fn resize_to(p: Pixels, w: u32, h: u32, alpha: bool) -> Result<Pixels> {
     if w as usize == p.width && h as usize == p.height {
         return Ok(p);
     }
-    let src = Image::from_vec_u8(p.width as u32, p.height as u32, p.rgba, PixelType::U8x4)?;
+    resize_rgba(&p.rgba, p.width as u32, p.height as u32, w, h, alpha)
+}
+
+/// Borrow the WIC buffer until the resize finishes instead of copying an
+/// entire intermediate image. No borrowed pixels escape the native frame.
+pub(crate) fn resize_rgba(
+    rgba: &[u8],
+    sw: u32,
+    sh: u32,
+    w: u32,
+    h: u32,
+    alpha: bool,
+) -> Result<Pixels> {
+    let src = ImageRef::new(sw, sh, rgba, PixelType::U8x4)?;
     let mut dst = Image::new(w, h, PixelType::U8x4);
-    Resizer::new().resize(
-        &src,
-        &mut dst,
-        Some(
-            &ResizeOptions::new()
-                .use_alpha(alpha)
-                .resize_alg(ResizeAlg::Convolution(FilterType::Bilinear)),
-        ),
-    )?;
+    let options = ResizeOptions::new()
+        .use_alpha(alpha)
+        .resize_alg(ResizeAlg::Convolution(FilterType::Bilinear));
+    // At most one fit can fan out. Grid cells, prefetch bursts and any
+    // concurrent fits keep the single-worker implementation.
+    static PARALLEL_FIT: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    if !alpha
+        && u64::from(w) * u64::from(h) >= 1_500_000
+        && h >= 128
+        && (sw != w || sh != h)
+        && let Ok(_permit) = PARALLEL_FIT.try_lock()
+    {
+        let stride = w as usize * 4;
+        let band = (h as usize).div_ceil(6);
+        let scale = f64::from(sh) / f64::from(h);
+        crate::raw_parallel::bands(dst.buffer_mut(), stride, band, |y, rows| {
+            let height = (rows.len() / stride) as u32;
+            let mut out = Image::from_slice_u8(w, height, rows, PixelType::U8x4)?;
+            // Keep the whole source visible so the bilinear kernel can
+            // sample on both sides of every internal band boundary.
+            let top = y as f64 * scale;
+            let end = ((y + height as usize) as f64 * scale).min(f64::from(sh));
+            Resizer::new().resize(
+                &src,
+                &mut out,
+                Some(&options.crop(0., top, f64::from(sw), end - top)),
+            )?;
+            Ok(())
+        })?;
+    } else {
+        Resizer::new().resize(&src, &mut dst, Some(&options))?;
+    }
     Ok(Pixels {
         width: w as usize,
         height: h as usize,
@@ -277,6 +331,28 @@ pub fn orient(p: Pixels, o: u16) -> Pixels {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn fit_bands_match_uninterrupted_bilinear_resize() {
+        let (sw, sh, w, h) = (1936u32, 1304u32, 1600u32, 1067u32);
+        let input: Vec<u8> = (0..sw * sh * 4)
+            .map(|i| (i.wrapping_mul(2654435761) >> 24) as u8)
+            .collect();
+        let src = ImageRef::new(sw, sh, &input, PixelType::U8x4).unwrap();
+        let mut reference = Image::new(w, h, PixelType::U8x4);
+        Resizer::new()
+            .resize(
+                &src,
+                &mut reference,
+                Some(
+                    &ResizeOptions::new()
+                        .use_alpha(false)
+                        .resize_alg(ResizeAlg::Convolution(FilterType::Bilinear)),
+                ),
+            )
+            .unwrap();
+        let p = resize_rgba(&input, sw, sh, w, h, false).unwrap();
+        assert!(p.rgba == reference.buffer());
+    }
     #[test]
     fn fast_thumb_refuses_sources_without_a_separate_camera_jpeg() {
         let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/tiny.jpg");

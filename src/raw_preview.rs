@@ -1,6 +1,20 @@
 //! Local GPU tone/color controls and scene-referred floating-point previews.
 //! CPU reference formulas and shared recipes; platform GPU backends release pixels after upload.
 
+/// Wide panoramas can still fit in one texture without losing a pixel. Pack
+/// scanlines consecutively and keep the unpadded size for sampling and zoom.
+pub(crate) fn texture_extent(size: [usize; 2], limit: usize) -> Option<[usize; 2]> {
+    let pixels = size[0].checked_mul(size[1])?;
+    if pixels == 0 || limit == 0 || pixels > 160_000_000 {
+        return None;
+    }
+    if size.iter().all(|&n| n <= limit) {
+        return Some(size);
+    }
+    let rows = pixels.div_ceil(limit);
+    (rows <= limit).then_some([limit, rows])
+}
+
 /// DNG table axes are H/S/V, with saturation the fastest varying element.
 #[derive(Clone, Debug)]
 pub struct HsvLookup {
@@ -176,6 +190,19 @@ fn rolloff_value(value: f32, amount: f32) -> f32 {
     let above = value - 0.5;
     0.5 + above / (1. + amount * above)
 }
+/// Keep the first 75% of available channel headroom linear. Ease the rest
+/// toward the display boundary with a continuous unit-slope join. This only
+/// affects chroma boosts, preserving neutral settings and desaturation.
+fn boost_channel(channel: f32, y: f32, gain: f32) -> f32 {
+    let delta = (channel - y) * (gain - 1.);
+    let room = if delta > 0. { 1. - channel } else { channel };
+    let excess = delta.abs() - room * 0.75;
+    if gain <= 1. || room <= 0. || excess <= 0. {
+        return channel + delta;
+    }
+    let knee = room * 0.25;
+    channel + delta.signum() * (room - knee * knee / (knee + excess))
+}
 /// CPU reference for the GPU scene shaders, histogram and pixel validation.
 /// The input is linear ProPhoto/D50; exposure is absolute, not a display delta.
 pub fn evaluate_scene(rgb: [f32; 3], settings: Settings, recipe: &Recipe) -> [f32; 3] {
@@ -216,14 +243,13 @@ pub fn evaluate_scene(rgb: [f32; 3], settings: Settings, recipe: &Recipe) -> [f3
     y = rgb[0] * 0.2880402 + rgb[1] * 0.7118741 + rgb[2] * 0.0000857;
     let saturation = if high > 1e-9 { (high - low) / high } else { 0. };
     let gain = (1. + b[5] * (1. - saturation)).max(0.) * (1. + b[6]).max(0.);
-    rgb = rgb.map(|v| v + (v - y) * (gain - 1.));
     // ProPhoto/D50 -> Bradford D65 -> linear sRGB. Row sums are one.
     [
         2.034075 * rgb[0] - 0.727334 * rgb[1] - 0.306741 * rgb[2],
         -0.228813 * rgb[0] + 1.231_73 * rgb[1] - 0.002917 * rgb[2],
         -0.008570 * rgb[0] - 0.153287 * rgb[1] + 1.161857 * rgb[2],
     ]
-    .map(|v| encode(v.clamp(0., 1.)).clamp(0., 1.))
+    .map(|v| encode(boost_channel(v, y, gain).clamp(0., 1.)).clamp(0., 1.))
 }
 
 #[cfg(not(any(windows, target_os = "macos")))]
@@ -259,6 +285,12 @@ vec3 apply_look(vec3 rgb, sampler3D look_table, bool look_encoded) {
     hsv.z=look_encoded?decode_s(max(value*entry.z,0.0)):max(value*entry.z,0.0);
     return hsv_rgb(hsv);
 }
+float boost_channel(float v,float y,float g) {
+    float delta=(v-y)*(g-1.),room=delta>0.?1.-v:v,excess=abs(delta)-.75*room;
+    if(g<=1.||room<=0.||excess<=0.)return v+delta;
+    float knee=.25*room;
+    return v+sign(delta)*(room-knee*knee/(knee+excess));
+}
 float curve_value(float x) {
     if(highlight_rolloff>0.0&&x>0.5){float a=x-0.5;x=0.5+a/(1.0+highlight_rolloff*a);}
     x=clamp(x,0.0,1.0);
@@ -274,9 +306,11 @@ void main() {
     float lo=min(x.r,min(x.g,x.b)),hi=max(x.r,max(x.g,x.b)),low=curve_value(lo),high=curve_value(hi);
     x=hi-lo>1e-9?vec3(low)+(x-vec3(lo))*(high-low)/(hi-lo):vec3(high);
     y=dot(x,vec3(.2880402,.7118741,.0000857));float sat=high>1e-9?(high-low)/high:0.0;
-    float g=max(0.0,1.0+chroma.y*(1.0-sat))*max(0.0,1.0+chroma.z);x+=(x-vec3(y))*(g-1.0);
+    float g=max(0.0,1.0+chroma.y*(1.0-sat))*max(0.0,1.0+chroma.z);
     x=vec3(dot(x,vec3(2.034075,-.727334,-.306741)),dot(x,vec3(-.228813,1.231730,-.002917)),dot(x,vec3(-.008570,-.153287,1.161857)));
-    x=clamp(x,0.0,1.0);color=vec4(clamp(vec3(encode_s(x.r),encode_s(x.g),encode_s(x.b)),0.0,1.0),1);
+    x=vec3(boost_channel(x.r,y,g),boost_channel(x.g,y,g),boost_channel(x.b,y,g));
+    float noise=(fract(52.9829189*fract(dot(floor(gl_FragCoord.xy),vec2(.06711056,.00583715))))-.5)/255.;
+    x=clamp(x,0.0,1.0);color=vec4(clamp(vec3(encode_s(x.r),encode_s(x.g),encode_s(x.b))+noise,0.0,1.0),1);
 }
 "#;
 
@@ -391,6 +425,25 @@ mod scene_tests {
         assert!(white[0] > neutral[0] && white[0] > 0.999);
     }
     #[test]
+    fn strong_saturation_still_separates_near_gamut_ramp() {
+        let recipe = Recipe::default();
+        let settings = Settings {
+            basic: [0., 0., 0., 0., 0., 1., 1.],
+            ..Default::default()
+        };
+        let ramp = (0..=128)
+            .map(|i| evaluate_scene([0.37 + i as f32 / 3200., 0.24, 0.19], settings, &recipe))
+            .collect::<Vec<_>>();
+        assert!(
+            ramp.windows(2).all(|w| w[1][0] > w[0][0]),
+            "clipped red plateau"
+        );
+        assert!(
+            ramp.iter()
+                .all(|p| p.iter().all(|c| (0.0..1.0).contains(c)))
+        );
+    }
+    #[test]
     fn minus_hundred_saturation_is_achromatic_even_with_vibrance() {
         let mut settings = Settings::default();
         settings.basic[5] = 1.;
@@ -473,6 +526,34 @@ pub struct LinearImage {
     pub pixels: Vec<[f32; 4]>,
     pub recipe: Recipe,
 }
+impl LinearImage {
+    /// Both windows use the same pre-tone camera pixels and display transforms.
+    pub fn from_frame(
+        frame: fastcull::raw_color::Frame,
+    ) -> (Self, fastcull::raw_color::GreySampler) {
+        let lookup = |map: fastcull::dcp::HsvMap| HsvLookup {
+            dims: map.dims,
+            data: map.data,
+            encoding: u32::from(map.encoding == fastcull::dcp::Encoding::Srgb),
+        };
+        (
+            Self {
+                #[cfg(any(windows, target_os = "macos"))]
+                resident: frame.resident,
+                size: frame.size,
+                pixels: frame.pixels,
+                recipe: Recipe {
+                    hue_sat: frame.pending_hue_sat,
+                    extra_look: frame.recipe.extra_look.map(lookup),
+                    look: frame.recipe.look.map(lookup),
+                    curve: frame.recipe.curve,
+                    baseline_exposure: frame.recipe.baseline_exposure,
+                },
+            },
+            frame.grey,
+        )
+    }
+}
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Settings {
     pub exposure: f32,
@@ -494,6 +575,7 @@ impl Default for Settings {
 pub struct DisplayState {
     pub settings: Settings,
     pub provenance: Option<fastcull::raw_recipe::FrameProvenance>,
+    pub packed_source: Option<[usize; 2]>,
 }
 /// Record recipe transitions, rather than writing the same diagnostic on every
 /// repaint. This is a callback-entry marker, not a GPU-completion event.
@@ -520,6 +602,7 @@ impl From<Settings> for DisplayState {
         Self {
             settings,
             provenance: None,
+            packed_source: None,
         }
     }
 }

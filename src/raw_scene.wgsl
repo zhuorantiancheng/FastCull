@@ -1,11 +1,5 @@
 // Full precision scene geometry. NR output remains a GPU texture; no full
 // camera-RGB readback or CPU ProPhoto bitmap is needed for display.
-struct Geometry {
-    size:vec4<u32>, // source w/h, output w/h
-    uv01:vec4<f32>, uv23:vec4<f32>,
-    row0:vec4<f32>, row1:vec4<f32>, row2:vec4<f32>,
-    correction:vec4<f32>, limits:vec4<f32>,
-}
 @group(0) @binding(0) var camera:texture_2d<f32>;
 @group(0) @binding(1) var scene:texture_storage_2d<rgba32float,write>;
 @group(0) @binding(2) var<uniform> g:Geometry;
@@ -37,10 +31,7 @@ fn geometry(@builtin(global_invocation_id) id:vec3<u32>) {
         let right=r2(r2((1.-f.y)*g.uv01.zw)+r2(f.y*g.uv23.xy));
         rgb=sample_camera(r2(r2((1.-f.x)*left)+r2(f.x*right)));
     }
-    let v=rgb*g.correction.xyz;
-    let out=vec3<f32>(dot(g.row0.xyz,v),dot(g.row1.xyz,v),dot(g.row2.xyz,v));
-    if(any(abs(out)>=vec3<f32>(g.limits.x)) || any(out!=out)) {atomicStore(&invalid,1u);}
-    textureStore(scene,id.xy,vec4<f32>(out,1.));
+    textureStore(scene,id.xy,vec4<f32>(prophoto(rgb),1.));
 }
 @group(1) @binding(0) var completed:texture_2d<f32>;
 @compute @workgroup_size(16,8)

@@ -1,16 +1,22 @@
 # FastCull
 
-轻量 RAW/JPEG 选片器，使用 Rust 开发，可独立运行，也可从 Adobe Bridge 和 Lightroom Classic 打开。2.11.0 提供 Windows 安装与注册包，以及 macOS Apple Silicon / Intel 独立构建包；Mac 桌面与 Adobe 宿主的人工验收范围见下文。
+轻量 RAW/JPEG 选片器，使用 Rust 开发，可独立运行，也可从 Adobe Bridge 和 Lightroom Classic 打开。支持 Windows 安装版、便携版，以及 macOS Apple Silicon 和 Intel 独立构建包。Mac 桌面与 Adobe 宿主的人工验收范围见下文。
 
 A fast RAW/JPEG photo culler with local RAW development, Adobe Bridge and Lightroom Classic integration. Windows installer and separate Apple Silicon / Intel macOS packages.
 
 macOS 的构建、安装和验证范围见 [macOS 说明](docs/MACOS.md)。下述安装包和快捷键说明针对 Windows。
 
+**软件更新**　从 2.12.0 起，欢迎页的「软件更新」和选片窗口左下角的齿轮都能检查 [GitHub 正式版](https://github.com/zhuorantiancheng/FastCull/releases/latest)。默认启动时后台检查，成功后 24 小时内不再自动请求。可关闭自动检查，随时手动检查。检查时仅请求发布清单，不上传照片、路径或选片数据。
+
+看到「有新版」后，点击下载并等待校验通过。显示「待更新」后可继续选片，也可取消本次更新。正常退出时程序再次校验安装包。Windows 安装版启动安装向导，请关闭 Adobe 应用并沿用原目录和组件。便携版更新当前主程序、配套 DLL 和许可说明，Mac 更新当前应用包，旧文件保留在同目录的 `FastCull-backup-*`。单独部署的 Adobe 脚本和热键助手需用完整包更新。旧版首次升级请手动下载安装包或解压便携包。
+
 **Windows 图形后端**使用 DirectX 12，优先选择 NVIDIA GPU。主选片器、曝光预览和独立 RAW 编辑窗口均使用 DirectX。迁移与验证范围见 [RAW DirectX 记录](docs/diagnostics/RAW-DIRECTX-2026-11-02.md)，故障对照见 [NVIDIA 图形后端记录](docs/diagnostics/FASTCULL-NVIDIA-2026-11-02.md)。
 
 **相机配置与 macOS 适配**：未显式指定 XMP 配置时优先读取 DNG 内嵌配置，再回退机型对应的本机 DCP 或相机矩阵；保留实际来源提示。macOS 使用 Metal，并标记 sRGB 图层供系统颜色匹配。两个架构的发布构建与自动验证以同一版本标签的 Actions 为准，人工 Adobe 宿主验收范围见 [macOS 说明](docs/MACOS.md)。
 
-**独立 RAW 编辑窗口**：支持 ARW/NEF/DNG，编辑曝光、白平衡、七项基础调整、裁切与星级。配置文件下拉框列出照片实际内嵌项和本机机型匹配项；DNG 首次编辑默认 Adobe Color，已保存的选择继续保留。编辑期间锁定主选片器，关闭时自动保存 XMP，失败保留草稿。基本显影不依赖 Adobe 软件；Adobe Color 读取本机已安装的配置资源，运行时不需要启动 Photoshop。线性浮点预览使用 NVIDIA DirectX / macOS Metal；色调及滑块模型与 LR/ACR 仍有差异，蒙版等未支持设置保留在 XMP 中。见 [RAW 编辑说明](docs/RAW-EDITING.md)。
+**选片自动显影**先用相机内嵌 JPEG 快速显示，照片与元数据就绪后，通常停留 75 毫秒开始后台显影 RAW，快速翻片时延长到 160 毫秒。单张和对比视图在 RAW 就绪后原位替换，曝光快调沿用到独立编辑窗口。可在 **设置 → 选片预览** 关闭。
+
+**独立 RAW 编辑窗口**：支持 ARW/NEF/CR2/DNG，编辑曝光、白平衡、七项基础调整、裁切与星级。配置文件下拉框列出照片实际内嵌项和本机机型匹配项；DNG 首次编辑默认 Adobe Color，已保存的选择继续保留。编辑期间锁定主选片器，关闭时自动保存 XMP，失败保留草稿。基本显影不依赖 Adobe 软件；Adobe Color 读取本机已安装的配置资源，运行时不需要启动 Photoshop。线性浮点预览使用 NVIDIA DirectX / macOS Metal；色调及滑块模型与 LR/ACR 仍有差异，蒙版等未支持设置保留在 XMP 中。见 [RAW 编辑说明](docs/RAW-EDITING.md)。
 
 ## 下载与安装
 
@@ -41,9 +47,11 @@ macOS 的构建、安装和验证范围见 [macOS 说明](docs/MACOS.md)。下�
 
 ## 使用
 
-独立打开程序后选择照片或文件夹，或将文件/文件夹拖入窗口。支持 **Sony ARW、Canon CR2、Nikon NEF、DNG、JPG/JPEG**；自动跳过其他类型。DNG 优先按 TIFF 索引直接读取内嵌 JPEG，网格选小预览、适屏选大预览，避免普通浏览时解码传感器数据；无可用 JPEG 时回退 LibRaw。预览尺寸由机型和拍摄设置决定，不保证与 RAW 传感器分辨率相同，100% 查看会检查有效输出尺寸。详见 [DNG 支持与性能](docs/DNG.md)。
+独立打开程序后选择照片或文件夹，或将文件/文件夹拖入窗口。支持 **Sony ARW、Canon CR2、Nikon NEF、DNG、JPG/JPEG**；自动跳过其他类型。DNG 优先按 TIFF 索引直接读取内嵌 JPEG，网格选小预览、适屏选大预览。没有可用 JPEG 时回退 LibRaw。预览尺寸由机型和拍摄设置决定，不保证与 RAW 传感器分辨率相同，100% 查看会检查有效输出尺寸。详见 [DNG 支持与性能](docs/DNG.md)。
 
 - **E / G / C**：单图、网格、对比。左右方向键切图；缩略图栏内滚轮快速切图。
+- 在网格或底部缩略图条按住 **Ctrl/Cmd** 逐张多选，按住 **Shift** 选连续范围，**Ctrl/Cmd+A** 选中当前可见照片。点星级或按 **0–5** 可统一修改星级，**0** 清除星级。
+- 在 Bridge 和独立模式，按 **Delete** 或点击「标记删除」来切换待删除状态。退出时选「删除并关闭」，一次将所有已标记的照片及独有的 XMP／ACR 旁车移到系统回收站。Lightroom Classic 目录中的照片请在 Lightroom 中删除。
 - **外观**：在窗口顶部选择浅色模式、深色模式或跟随系统，即时切换并自动保存。欢迎页、选片、裁切和独立 RAW 编辑共用平面化样式；已打开的窗口会同步外观选择。
 - 支持星级、旗标、颜色及拍摄元数据筛选；支持曝光快速调整和双图独立/联动查看。
 - 100% 查看支持点击位置放大，切图保留相对查看位置。

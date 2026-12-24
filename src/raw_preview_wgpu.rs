@@ -168,12 +168,19 @@ impl Preview {
             error: Mutex::new(None),
         })
     }
+    pub fn discrete_gpu(&self) -> bool {
+        self.state.adapter.get_info().device_type == wgpu::DeviceType::DiscreteGpu
+    }
     pub fn prewarm(self: &Arc<Self>) {
         let preview = self.clone();
         std::thread::Builder::new()
             .name("raw-display-warmup".into())
             .spawn(move || {
                 preview.pipelines();
+                if fastcull::raw_compute::demosaic_warmup_enabled() {
+                    fastcull::raw_compute::prewarm_demosaic();
+                }
+                fastcull::raw_compute::prewarm_scene();
             })
             .expect("RAW display warmup");
     }
@@ -187,6 +194,29 @@ impl Preview {
             );
             p
         })
+    }
+    /// Prepare on the culling worker. The main window can keep showing its
+    /// JPEG until validation and any large host-to-device transfer succeed.
+    pub fn prepare_linear(&self, image: LinearImage) -> Result<Arc<LinearTexture>, String> {
+        self.pipelines();
+        let device = &self.state.device;
+        let gpu = if let Some(scene) = image.resident {
+            validate_resident(image.size, &scene.samples, &image.recipe, &device.limits())?;
+            image_resources(device, scene.texture, &image.recipe)
+        } else {
+            upload_image(
+                device,
+                &self.state.queue,
+                image.size,
+                &image.pixels,
+                &image.recipe,
+            )?
+        };
+        Ok(Arc::new(LinearTexture {
+            size: image.size,
+            recipe: image.recipe,
+            state: Mutex::new(ImageState::Ready(gpu)),
+        }))
     }
     pub fn upload(self: &Arc<Self>, image: LinearImage) -> Arc<LinearTexture> {
         *self.error.lock().unwrap() = None;
@@ -227,7 +257,7 @@ impl Preview {
             curve: self.identity_curve.clone(),
             look: self.identity_look.clone(),
         };
-        let params = parameters(
+        let mut params = parameters(
             canvas,
             rect,
             uvs,
@@ -236,6 +266,9 @@ impl Preview {
             false,
             self.pipelines().srgb_target,
         );
+        if let Some(size) = display.packed_source {
+            params[10] = [size[0] as f32, size[1] as f32, 0., 0.];
+        }
         let draw = Draw::new(&self.state.device, self.pipelines(), &gpu, params);
         painter.add(egui_wgpu::Callback::new_paint_callback(
             canvas,
@@ -260,7 +293,7 @@ impl Preview {
     ) {
         let display = settings.into();
         let settings = display.settings;
-        let params = parameters(
+        let mut params = parameters(
             canvas,
             rect,
             uvs,
@@ -269,6 +302,10 @@ impl Preview {
             true,
             self.state.target_format.is_srgb(),
         );
+        let limit = self.state.device.limits().max_texture_dimension_2d as usize;
+        if texture.size.iter().any(|&side| side > limit) {
+            params[10] = [texture.size[0] as f32, texture.size[1] as f32, 0., 0.];
+        }
         painter.add(egui_wgpu::Callback::new_paint_callback(
             canvas,
             Callback {
@@ -297,10 +334,7 @@ fn validate_image(
     limits: &wgpu::Limits,
 ) -> Result<(), String> {
     let [w, h] = size;
-    if w == 0
-        || h == 0
-        || w > limits.max_texture_dimension_2d as usize
-        || h > limits.max_texture_dimension_2d as usize
+    if super::texture_extent(size, limits.max_texture_dimension_2d as usize).is_none()
         || w.checked_mul(h) != Some(pixels.len())
     {
         return Err("浮点 RAW 预览尺寸无效或超过显卡纹理上限".into());
@@ -362,9 +396,12 @@ fn upload_image(
     let started = std::time::Instant::now();
     validate_image(size, pixels, recipe, &device.limits())?;
     let validation_ms = started.elapsed().as_secs_f64() * 1000.;
+    let [width, height] =
+        super::texture_extent(size, device.limits().max_texture_dimension_2d as usize)
+            .ok_or("浮点 RAW 预览超过显卡纹理上限")?;
     let extent = wgpu::Extent3d {
-        width: size[0] as u32,
-        height: size[1] as u32,
+        width: width as u32,
+        height: height as u32,
         depth_or_array_layers: 1,
     };
     let texture = device.create_texture(&wgpu::TextureDescriptor {
@@ -377,16 +414,34 @@ fn upload_image(
         usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
         view_formats: &[],
     });
-    queue.write_texture(
-        texture.as_image_copy(),
-        bytemuck::cast_slice(pixels),
-        wgpu::TexelCopyBufferLayout {
-            offset: 0,
-            bytes_per_row: Some(extent.width * 16),
-            rows_per_image: None,
-        },
-        extent,
-    );
+    // Split large uploads on row boundaries. Upload the partial last row
+    // separately so a panorama never needs a second padded float32 buffer.
+    let rows = pixels.len() / width;
+    let chunk = (64 * 1024 * 1024 / (width * 16)).max(1);
+    let upload = |y: usize, w: usize, h: usize| {
+        let mut dest = texture.as_image_copy();
+        dest.origin.y = y as u32;
+        queue.write_texture(
+            dest,
+            bytemuck::cast_slice(&pixels[y * width..y * width + w * h]),
+            wgpu::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(w as u32 * 16),
+                rows_per_image: None,
+            },
+            wgpu::Extent3d {
+                width: w as u32,
+                height: h as u32,
+                depth_or_array_layers: 1,
+            },
+        );
+    };
+    for y in (0..rows).step_by(chunk) {
+        upload(y, width, chunk.min(rows - y));
+    }
+    if rows < height {
+        upload(rows, pixels.len() % width, 1);
+    }
     let upload_bytes = (pixels.len() * 16) as u64;
     fastcull::raw_trace::add_h2d(upload_bytes);
     log::info!(
@@ -443,7 +498,7 @@ fn image_resources(device: &wgpu::Device, texture: wgpu::Texture, recipe: &Recip
     }
 }
 
-type Parameters = [[f32; 4]; 10];
+type Parameters = [[f32; 4]; 11];
 fn parameters(
     canvas: egui::Rect,
     rect: egui::Rect,
@@ -528,6 +583,7 @@ fn parameters(
                 ]
             })
             .unwrap_or([0.; 4]),
+        [0.; 4],
     ]
 }
 struct Draw {

@@ -15,6 +15,7 @@
 #include <atomic>
 #include <thread>
 #include <cstdlib>
+#include <cerrno>
 #include <array>
 #include <vector>
 #ifdef _OPENMP
@@ -173,62 +174,6 @@ FC_EXPORT int fc_raw_info(const FCPathChar *path, FCInfo *out, char *error) {
     } catch(const std::exception &e) { return fail(error,e.what()); }
       catch(...) { return fail(error,"LibRaw metadata exception"); }
 }
-FC_EXPORT int fc_raw_decode(const FCPathChar *path, int full, FCFrame *out, char *error) {
-    try {
-        memset(out,0,sizeof(*out));
-        LibRaw raw(LIBRAW_OPTIONS_NO_DATAERR_CALLBACK);
-        raw.imgdata.rawparams.max_raw_memory_mb=1024;
-        auto &p=raw.imgdata.params;
-        p.user_flip=0; p.use_camera_wb=1;p.no_auto_bright=1;p.output_color=1;p.output_bps=8;
-        p.user_qual=3;p.half_size=full?0:1;
-        int code=open_camera(raw,path);
-        if (code) return fail(error,libraw_strerror(code));
-        if (!dimensions(raw.imgdata.sizes.width,raw.imgdata.sizes.height)) return fail(error,"RAW dimensions exceed 160 MP limit");
-        libraw_processed_image_t *image=nullptr;
-        if (!raw.unpack_thumb()) image=raw.dcraw_make_mem_thumb(&code);
-        unsigned w=image?image->width:0,h=image?image->height:0;
-        if (image && image->type==LIBRAW_IMAGE_JPEG && !jpeg_size(image->data,image->data_size,w,h)) {
-            LibRaw::dcraw_clear_mem(image);image=nullptr;w=h=0;
-        }
-        // Byte length is not a reliable proxy for resolution. Check additional
-        // previews whose dimensions are larger or absent from the metadata.
-        for (int i=1;i<raw.imgdata.thumbs_list.thumbcount;++i) {
-            const auto &candidate=raw.imgdata.thumbs_list.thumblist[i];
-            if (candidate.twidth && candidate.theight && uint64_t(candidate.twidth)*candidate.theight<=uint64_t(w)*h) continue;
-            if (raw.unpack_thumb_ex(i)) continue;
-            auto *next=raw.dcraw_make_mem_thumb(&code);
-            if (!next) continue;
-            unsigned nw=next->width,nh=next->height;
-            bool valid=next->type==LIBRAW_IMAGE_JPEG?jpeg_size(next->data,next->data_size,nw,nh):dimensions(nw,nh);
-            if (valid && uint64_t(nw)*nh>uint64_t(w)*h) {
-                if (image) LibRaw::dcraw_clear_mem(image);
-                image=next;w=nw;h=nh;
-            } else LibRaw::dcraw_clear_mem(next);
-        }
-        if (image && ((image->type!=LIBRAW_IMAGE_JPEG && image->type!=LIBRAW_IMAGE_BITMAP) ||
-            (image->type==LIBRAW_IMAGE_BITMAP && (image->bits!=8 || image->colors>4)))) {
-            LibRaw::dcraw_clear_mem(image);image=nullptr;
-        }
-        bool rendered=false;
-        if (!image || (full && (w+2<raw.imgdata.sizes.width || h+2<raw.imgdata.sizes.height))) {
-            if (image) LibRaw::dcraw_clear_mem(image);
-            image=nullptr;
-            configure_develop_threads();
-            if ((code=raw.unpack()) || (code=raw.dcraw_process())) return fail(error,libraw_strerror(code));
-            image=raw.dcraw_make_mem_image(&code);rendered=true;
-            if (!image) return fail(error,libraw_strerror(code));
-            w=image->width;h=image->height;
-        }
-        if (!dimensions(w,h) || (image->type!=LIBRAW_IMAGE_JPEG && image->type!=LIBRAW_IMAGE_BITMAP)) {
-            LibRaw::dcraw_clear_mem(image);return fail(error,"Unsupported preview encoding or dimensions");
-        }
-        out->kind=image->type==LIBRAW_IMAGE_JPEG?1:2;
-        out->width=w;out->height=h;out->channels=image->colors;out->bits=image->bits;
-        out->rendered=rendered?1:0;out->len=image->data_size;out->data=image->data;out->owner=image;
-        return 0;
-    } catch(const std::exception &e) { return fail(error,e.what()); }
-      catch(...) { return fail(error,"LibRaw decode exception"); }
-}
 FC_EXPORT void fc_raw_release(void *image) {
     if (image) LibRaw::dcraw_clear_mem(static_cast<libraw_processed_image_t*>(image));
 }
@@ -366,11 +311,28 @@ struct FCEntropyDispatch {
     char decoder[32];
 };
 static_assert(sizeof(FCEntropyDispatch)==88,"dispatch ABI layout changed");
-// Keep the established callback ABI. Audit data travels through the separate
-// fc_raw_last_unpack_dispatch export, never through a larger callback payload.
+// Sony and linear DNG keep their original 20-byte callback. Only the new
+// single-plane kinds use ABI 3. A host that does not know the kind declines it.
 struct FCEntropyParams {uint32_t abi,kind,width,height,channels;};
 static_assert(sizeof(FCEntropyParams)==20,"GPU entropy ABI layout changed");
+enum { FC_NEF14=3, FC_CR2=4, FC_MOSAIC_DNG=5, FC_JXL_RGB=6 };
 using FCEntropyCompute=int(*)(void*,uint16_t*,const FCEntropyParams*);
+// The buffer holds original compressed tiles and a private, rewritten RAW
+// directory. The strip at EOF is supplied exclusively by the tile callback.
+struct FCJxlSource {
+    const void *header;
+    size_t length;
+    FCEntropyCompute decode;
+    void *context;
+};
+// Only an open/unpack incompatibility permits a second attempt on disk.
+// Cancellation, device failures and a busy editor must not restart decoding.
+constexpr int FC_JXL_RETRY_FILE=-2;
+struct FCBayerStream {
+    FCEntropyParams base;
+    uint32_t offset,bytes,meta,rows,tile_width,tile_height,slices,slice_width,last_width;
+};
+static_assert(sizeof(FCBayerStream)==56,"Bayer stream ABI layout changed");
 // reason: 0 adopted, 1 decoder not in the supported set, 2 size limit,
 // 3 no entropy callback requested, 4 unpack skipped (cached frame reused).
 enum { FC_DISPATCH_ADOPTED=0, FC_DISPATCH_DECODER=1, FC_DISPATCH_SIZE=2, FC_DISPATCH_NO_CALLBACK=3, FC_DISPATCH_REUSED=4,
@@ -425,6 +387,23 @@ struct ReadMapping {
 };
 struct DevelopRaw : LibRaw {
     ReadMapping mapping;
+    // Only the opt-in culling entry accepts GPU-owned pixels. Leave the
+    // original callbacks, output frame ABI and repeatable editor decode intact.
+    struct ResidentReady {};
+    bool allow_resident=false;
+    bool gpu_output_supported() const {
+        const auto &d=imgdata;
+        const auto &p=d.params;
+        return allow_resident && compute && d.idata.colors==3 &&
+            !d.idata.is_foveon && !libraw_internal_data.internal_output_params.mix_green &&
+            !libraw_internal_data.internal_output_params.fuji_width &&
+            d.sizes.pixel_aspect==1. && d.sizes.flip==0 && !p.half_size &&
+            !p.med_passes && p.highlight==1 && p.output_color==0 &&
+            !p.camera_profile && p.no_auto_bright && p.bright==1.f &&
+            p.output_bps==16 && p.gamm[0]==1. && p.gamm[1]==1. &&
+            !std::getenv("FASTCULL_LIBRAW_PACK");
+    }
+    bool can_finish_on_gpu() const { return imgdata.image && gpu_output_supported(); }
     FCBayerCompute compute=nullptr;
     void *compute_context=nullptr;
     void (LibRaw::*original_decoder)()=nullptr;
@@ -449,7 +428,32 @@ struct DevelopRaw : LibRaw {
         record.tiff_samples=libraw_internal_data.unpacker_data.tiff_samples;
         record.shot_select=imgdata.rawparams.shot_select;
     }
-    int unpack_compute(FCEntropyCompute fn,void *ctx){
+    uint32_t bayer_stream_kind(const char *name) const {
+        const auto &d=imgdata;
+        const auto &u=libraw_internal_data.unpacker_data;
+        const auto &s=d.sizes;
+        if(!allow_resident || !name || d.idata.filters<=1000 || d.idata.colors!=3 ||
+           d.rawparams.shot_select || d.idata.raw_count!=1 || u.load_flags || u.order!=0x4949 ||
+           u.data_offset<=0 || u.data_offset>UINT32_MAX || u.data_size<=0 || u.data_size>UINT32_MAX ||
+           !dimensions(s.raw_width,s.raw_height) || uint64_t(s.raw_width)*s.raw_height>64000000 ||
+           std::getenv("FASTCULL_LIBRAW_BAYER"))return 0;
+        if(!std::strcmp(name,"nikon_load_raw()") && !d.idata.dng_version &&
+           u.tiff_compress==34713 && u.tiff_bps==14 && u.tiff_samples==1 &&
+           u.meta_offset>0 && u.meta_offset<=UINT32_MAX && !u.zero_after_ff &&
+           d.color.curve[16382]!=d.color.curve[16383] && s.height &&
+           s.top_margin+s.height<=s.raw_height)return FC_NEF14;
+        if(!std::strcmp(name,"lossless_jpeg_load_raw()") && !d.idata.dng_version &&
+           d.idata.maker_index==LIBRAW_CAMERAMAKER_Canon && u.tiff_samples==4 &&
+           u.tiff_bps==14 && u.tiff_compress==6 && u.cr2_slice[0] && s.raw_width!=3984)
+            return FC_CR2;
+        if(!std::strcmp(name,"lossless_dng_load_raw()") && d.idata.dng_version>=0x1010000 &&
+           u.tiff_compress==7 && u.tiff_samples==1 && u.tiff_bps==16 &&
+           !(u.dng_frames[0]&255) && u.tile_width<=1024 && u.tile_length<=1024 &&
+           s.raw_width!=u.tile_width*2)
+            return FC_MOSAIC_DNG;
+        return 0;
+    }
+    int unpack_compute(FCEntropyCompute fn,void *ctx,size_t jxl_header=0){
         FCEntropyDispatch record{};
         record.abi=2;
         fill_dispatch(record);
@@ -459,17 +463,32 @@ struct DevelopRaw : LibRaw {
             ~Publish(){raw.unpack_dispatch=nullptr;record.abi=2;fc_last_dispatch=record;fc_last_dispatch_valid=true;}
         } publish{*this,record};
         unpack_dispatch=&record;
-        if(!fn){record.reason=FC_DISPATCH_NO_CALLBACK;return LibRaw::unpack();}
         const char *name=unpack_function_name();
-        if(!std::strcmp(name,"sony_ljpeg_load_raw()") && imgdata.idata.colors==3 && imgdata.idata.filters &&
+        if(jxl_header){
+            const auto &u=libraw_internal_data.unpacker_data;
+            const auto &s=imgdata.sizes;
+            // There is no packed strip in this datastream. An unsupported
+            // layout must return to the host for a real file-backed retry.
+            if(!fn || !allow_resident || !name || std::strcmp(name,"packed_dng_load_raw()") ||
+               !imgdata.idata.dng_version || imgdata.idata.filters || imgdata.idata.colors!=3 ||
+               imgdata.rawparams.shot_select || (u.dng_frames[0]&255) || u.tiff_samples!=3 ||
+               u.tiff_bps!=16 || u.tiff_compress!=1 || uint64_t(u.data_offset)!=jxl_header ||
+               !dimensions(s.raw_width,s.raw_height) || uint64_t(s.raw_width)*s.raw_height>40000000){
+                record.reason=FC_DISPATCH_COMMIT_LAYOUT;return LIBRAW_DATA_ERROR;
+            }
+            entropy_kind=FC_JXL_RGB;
+        }
+        else if(!fn){record.reason=FC_DISPATCH_NO_CALLBACK;return LibRaw::unpack();}
+        else if(!std::strcmp(name,"sony_ljpeg_load_raw()") && imgdata.idata.colors==3 && imgdata.idata.filters &&
             !(imgdata.sizes.raw_width&1) && !(imgdata.sizes.raw_height&1))
             entropy_kind=1;
         else if(!std::strcmp(name,"lossless_dng_load_raw()") && imgdata.idata.dng_version>=0x1010000 && !imgdata.idata.filters && imgdata.idata.colors==3 &&
             libraw_internal_data.unpacker_data.tiff_samples==3 && imgdata.rawparams.shot_select==0 &&
             (libraw_internal_data.unpacker_data.dng_frames[0]&255)==0)
             entropy_kind=2;
+        else entropy_kind=bayer_stream_kind(name);
         if(!entropy_kind){record.reason=FC_DISPATCH_DECODER;return LibRaw::unpack();}
-        if(uint64_t(imgdata.sizes.raw_width)*imgdata.sizes.raw_height*(entropy_kind==1?1:3)>160000000){
+        if(uint64_t(imgdata.sizes.raw_width)*imgdata.sizes.raw_height*(entropy_kind==2?3:1)>160000000){
             record.reason=FC_DISPATCH_SIZE;return LibRaw::unpack();
         }
         record.matched=entropy_kind;record.reason=FC_DISPATCH_NOT_CALLED;
@@ -479,10 +498,46 @@ struct DevelopRaw : LibRaw {
         load_raw=static_cast<void(LibRaw::*)()>(&DevelopRaw::gpu_unpack_tiles);
         struct Restore {DevelopRaw &raw;~Restore(){raw.restore_decoder();}} restore{*this};
         int code=LibRaw::unpack();
+        if(jxl_header && !code && record.reason!=FC_DISPATCH_ADOPTED)return LIBRAW_DATA_ERROR;
         if(!code)fill_dispatch(record); // LibRaw may clear geometry on cancellation.
         return code;
     }
     void gpu_unpack_tiles(){
+        if(entropy_kind==FC_JXL_RGB){
+            load_raw=original_decoder;
+            auto &dispatch=*unpack_dispatch;
+            const auto &s=imgdata.sizes;
+            if(!imgdata.image || imgdata.rawdata.raw_image || s.raw_pitch!=s.raw_width*8u){
+                dispatch.reason=FC_DISPATCH_COMMIT_LAYOUT;throw LIBRAW_EXCEPTION_IO_CORRUPT;
+            }
+            FCEntropyParams params={4,FC_JXL_RGB,s.raw_width,s.raw_height,4};
+            dispatch.callback=1;
+            const int status=entropy_compute(entropy_context,&imgdata.image[0][0],&params);
+            if(status<0){dispatch.reason=FC_DISPATCH_CANCELLED;throw LIBRAW_EXCEPTION_CANCELLED_BY_CALLBACK;}
+            if(status!=1){dispatch.reason=FC_DISPATCH_DECLINED;throw LIBRAW_EXCEPTION_IO_CORRUPT;}
+            dispatch.reason=FC_DISPATCH_CANCELLED;
+            checkCancel();
+            // Match adobe_copy_pixel. Common linear DNGs have an identity
+            // curve and need no second pass over the decoded plane.
+            auto &curve=imgdata.color.curve;
+            for(unsigned k=0;k<65536;k++)if(curve[k]!=k){
+                for(unsigned row=0;row<s.raw_height;row++){
+                    checkCancel();
+                    auto *line=imgdata.image+size_t(row)*s.raw_width;
+                    for(unsigned x=0;x<s.raw_width;x++)
+                        for(unsigned c=0;c<3;c++)line[x][c]=curve[line[x][c]];
+                }
+                break;
+            }
+            dispatch.reason=FC_DISPATCH_ADOPTED;
+            return;
+        }
+        // crop_masked_pixels checks decoder identity when calibrating CR2.
+        // Restore it before either the new decode or the original fallback.
+        if(entropy_kind>=FC_NEF14){
+            load_raw=original_decoder;
+            return unpack_bayer_stream();
+        }
         FCEntropyParams params={1,entropy_kind,imgdata.sizes.raw_width,imgdata.sizes.raw_height,entropy_kind==1?1u:3u};
         const size_t count=size_t(params.width)*params.height*params.channels;
         std::vector<uint16_t> pixels(count);
@@ -509,12 +564,215 @@ struct DevelopRaw : LibRaw {
         checkCancel();
         dispatch.reason=FC_DISPATCH_ADOPTED;
     }
+    void unpack_bayer_stream(){
+        const auto &u=libraw_internal_data.unpacker_data;
+        const auto &s=imgdata.sizes;
+        const unsigned w=s.raw_width,h=s.raw_height;
+        auto &dispatch=*unpack_dispatch;
+        if(!imgdata.rawdata.raw_image || s.raw_pitch!=w*2){
+            dispatch.reason=FC_DISPATCH_COMMIT_LAYOUT;
+            return (this->*original_decoder)();
+        }
+        const FCBayerStream request={{3,entropy_kind,w,h,1},uint32_t(u.data_offset),
+            uint32_t(u.data_size),uint32_t(u.meta_offset),s.height,u.tile_width,u.tile_length,
+            u.cr2_slice[0],u.cr2_slice[1],u.cr2_slice[2]};
+        // Never expose a partially decoded image to LibRaw on rejection.
+        std::vector<ushort> samples(size_t(w)*h);
+        dispatch.callback=1;
+        const int status=entropy_compute(entropy_context,samples.data(),&request.base);
+        dispatch.reason=FC_DISPATCH_CANCELLED;
+        if(status<0)throw LIBRAW_EXCEPTION_CANCELLED_BY_CALLBACK;
+        checkCancel();
+        if(status!=1){
+            dispatch.reason=FC_DISPATCH_DECLINED;
+            return (this->*original_decoder)();
+        }
+        // Nikon decodes only the active row count, even for a cropped NEF.
+        const int rows=entropy_kind==FC_NEF14?s.height:h;
+        const auto *curve=imgdata.color.curve;
+        auto *dst=imgdata.rawdata.raw_image;
+#ifdef _OPENMP
+#pragma omp parallel for schedule(static)
+#endif
+        for(int y=0;y<rows;++y){
+            const size_t start=size_t(y)*w;
+            for(unsigned x=0;x<w;++x)dst[start+x]=curve[samples[start+x]];
+        }
+        checkCancel();
+        dispatch.reason=FC_DISPATCH_ADOPTED;
+    }
     void set_compute(FCBayerCompute fn,void *ctx) {
         compute=fn;compute_context=ctx;
+        sensor_input=SensorInput::Standard;
         callbacks.interpolate_bayer_cb=nullptr;
+    }
+    // LibRaw 0.22.2 calls copy_bayer before adjust_maximum, then calls
+    // scale_colors_loop with the actual WB gains. Only a fixed WB can defer
+    // expanding the mosaic until that second callback.
+    enum class SensorInput { Standard, Bayer, LinearDng };
+    SensorInput sensor_input=SensorInput::Standard;
+    int phase[2][2]={};
+    ushort channel_black[4]={};
+    bool fixed_sensor_input() const {
+        const auto &d=imgdata;
+        const auto &s=d.sizes;
+        const auto &p=d.params;
+        const auto &io=libraw_internal_data.internal_output_params;
+        return gpu_output_supported() && !io.shrink && !io.zero_is_bad &&
+            s.width==s.iwidth && s.height==s.iheight && s.width>=16 && s.height>=16 &&
+            !p.use_auto_wb && (!p.use_camera_wb || d.color.cam_mul[0]>0.00001f) &&
+            !p.no_auto_scale && !p.threshold && !p.green_matching && !p.four_color_rgb &&
+            !p.bad_pixels && !p.dark_frame && p.aber[0]==1 && p.aber[2]==1 &&
+            !d.color.cblack[4] && !d.color.cblack[5] &&
+            !std::getenv("FASTCULL_LIBRAW_SENSOR");
+    }
+    void copy_bayer(ushort black[4],ushort *peak) override {
+        const auto &d=imgdata;
+        const auto &s=d.sizes;
+        if(!d.image || !fixed_sensor_input() || d.params.user_qual!=3 || d.idata.filters<=1000 ||
+           !d.rawdata.raw_image || is_phaseone_compressed() ||
+           s.left_margin+s.width>s.raw_width || s.top_margin+s.height>s.raw_height ||
+           s.raw_pitch%2 || s.raw_pitch<2u*(s.left_margin+s.width)) {
+            return LibRaw::copy_bayer(black,peak);
+        }
+        const char *decoder=unpack_function_name();
+        if(!decoder || (std::strcmp(decoder,"sony_ljpeg_load_raw()") &&
+           std::strcmp(decoder,"unpacked_load_raw()") && std::strcmp(decoder,"nikon_load_raw()") &&
+           std::strcmp(decoder,"lossless_jpeg_load_raw()") && std::strcmp(decoder,"lossless_dng_load_raw()")))
+            return LibRaw::copy_bayer(black,peak);
+        for(int y=0;y<8;++y)for(int x=0;x<2;++x) {
+            const int c=COLOR(y,x);
+            if(y<2)phase[y][x]=c;
+            if(c<0 || c>3 || c!=phase[y&1][x])return LibRaw::copy_bayer(black,peak);
+        }
+        // Max before subtracting the constant black per phase is exact.
+        // Keep LibRaw's peak-dependent white point, including on NEF.
+        const int w=s.width,h=s.height;
+        std::vector<int> peaks(h);
+#ifdef _OPENMP
+#pragma omp parallel for schedule(static)
+#endif
+        for(int y=0;y<h;++y) {
+            const auto *row=d.rawdata.raw_image+size_t(y+s.top_margin)*(s.raw_pitch/2)+s.left_margin;
+            int a=0,b=0;
+            for(int x=0;x+1<w;x+=2) {
+                a=std::max(a,int(row[x]));
+                b=std::max(b,int(row[x+1]));
+            }
+            if(w&1)a=std::max(a,int(row[w-1]));
+            peaks[y]=std::max(a-black[phase[y&1][0]],b-black[phase[y&1][1]]);
+        }
+        const int maximum=*std::max_element(peaks.begin(),peaks.end());
+        if(maximum<=0)return LibRaw::copy_bayer(black,peak);
+        *peak=ushort(maximum);
+        std::copy_n(black,4,channel_black);
+        sensor_input=SensorInput::Bayer;
+    }
+    static ushort scaled_sample(int value,float gain) {
+        return ushort(std::clamp(value*gain,0.f,65535.f));
+    }
+    void scale_colors_loop(float gains[4]) override {
+        auto &d=imgdata;
+        const auto &s=d.sizes;
+        const int w=s.width,h=s.height;
+        const auto source=sensor_input;
+        sensor_input=SensorInput::Standard;
+        if(source==SensorInput::Bayer) {
+            // raw2image_ex zeroed the other three slots. Let pre_interpolate
+            // merge the second green as usual, after its own gain was applied.
+#ifdef _OPENMP
+#pragma omp parallel for schedule(static)
+#endif
+            for(int y=0;y<h;++y) {
+                const auto *row=d.rawdata.raw_image+size_t(y+s.top_margin)*(s.raw_pitch/2)+s.left_margin;
+                auto *dst=d.image+size_t(y)*w;
+                const int a=phase[y&1][0],b=phase[y&1][1];
+                const float ga=gains[a],gb=gains[b];
+                const int ba=channel_black[a],bb=channel_black[b];
+                for(int x=0;x+1<w;x+=2) {
+                    dst[x][a]=scaled_sample(std::max(0,int(row[x])-ba),ga);
+                    dst[x+1][b]=scaled_sample(std::max(0,int(row[x+1])-bb),gb);
+                }
+                if(w&1)dst[w-1][a]=scaled_sample(std::max(0,int(row[w-1])-ba),ga);
+            }
+            return;
+        }
+        if(source==SensorInput::LinearDng) {
+#ifdef _OPENMP
+#pragma omp parallel for schedule(static)
+#endif
+            for(int y=0;y<h;++y) {
+                const auto *src=d.rawdata.color4_image+size_t(y)*w;
+                auto *row=d.image+size_t(y)*w;
+                for(int x=0;x<w;++x)for(int c=0;c<4;++c)
+                    row[x][c]=scaled_sample(src[x][c],gains[c]);
+            }
+            return;
+        }
+        LibRaw::scale_colors_loop(gains);
+    }
+    // For an unpacked, tightly packed linear DNG with no black correction,
+    // the raw four-slot pixels already have LibRaw's working image layout.
+    // Read them directly, leaving the original allocation untouched for retry.
+    void try_linear_sensor() {
+        auto &d=imgdata;
+        if(!allow_resident || !compute || d.image || !d.rawdata.color4_image ||
+           !d.rawdata.iparams.dng_version || d.rawdata.iparams.filters)return;
+        raw2image_start();
+        const auto &s=d.sizes;
+        if(!fixed_sensor_input() || s.top_margin || s.left_margin || s.width!=s.raw_width ||
+           s.height!=s.raw_height || s.raw_pitch!=s.width*8u || !dimensions(s.width,s.height) ||
+           d.params.cropbox[2]!=~0u || d.params.cropbox[3]!=~0u || d.params.exp_correc ||
+           is_phaseone_compressed())return;
+        libraw_decoder_info_t decoder{};
+        if(get_decoder_info(&decoder)!=LIBRAW_SUCCESS || !decoder.decoder_name ||
+           (std::strcmp(decoder.decoder_name,"lossless_dng_load_raw()") &&
+            std::strcmp(decoder.decoder_name,"packed_dng_load_raw()")))return;
+        adjust_bl();
+        if(d.color.black || std::any_of(d.color.cblack,d.color.cblack+6,[](unsigned b){return b!=0;}))return;
+        const int w=s.width,h=s.height;
+        std::vector<ushort> peaks(h);
+#ifdef _OPENMP
+#pragma omp parallel for schedule(static)
+#endif
+        for(int y=0;y<h;++y) {
+            const auto *row=d.rawdata.color4_image+size_t(y)*w;
+            ushort peak=0;
+            for(int x=0;x<w;++x)for(int c=0;c<4;++c)peak=std::max(peak,row[x][c]);
+            peaks[y]=peak;
+        }
+        d.color.data_maximum=*std::max_element(peaks.begin(),peaks.end());
+        if(!(decoder.decoder_flags & LIBRAW_DECODER_FIXEDMAXC))adjust_maximum();
+        if(d.params.user_sat>0)d.color.maximum=d.params.user_sat;
+        checkCancel();
+        d.image=static_cast<ushort(*)[4]>(LibRaw::malloc(size_t(w)*h*sizeof(*d.image)));
+        sensor_input=SensorInput::LinearDng;
+        scale_colors();
+        checkCancel();
+        prepare_interpolate(this);
+        // Only reached when the GPU declined. dcraw_process restores metadata
+        // from rawdata and owns the normal CPU path, with no second upload.
+        free_image();
+        allow_resident=false;
+    }
+    void configure_preview(FCBayerCompute fn,void *ctx) {
+        set_compute(fn,ctx);
+        callbacks.pre_interpolate_cb=fn?prepare_bayer:nullptr;
     }
     static void prepare_interpolate(void *pointer) {
         linear_exposure(pointer);
+        auto &raw=*static_cast<DevelopRaw*>(pointer);
+        auto &d=raw.imgdata;
+        if(!d.idata.filters && raw.can_finish_on_gpu()) {
+            // Three-channel linear DNG already contains camera RGB.
+            FCBayerParams params={2,d.sizes.width,d.sizes.height,0,{},nullptr};
+            const int status=raw.compute(raw.compute_context,&d.image[0][0],&params);
+            if(status==2)throw ResidentReady{};
+            if(status<0)throw LIBRAW_EXCEPTION_CANCELLED_BY_CALLBACK;
+        }
+        prepare_bayer(pointer);
+    }
+    static void prepare_bayer(void *pointer) {
         auto &raw=*static_cast<DevelopRaw*>(pointer);
         auto &d=raw.imgdata;
         bool supported=raw.compute && d.params.user_qual==3 && d.idata.filters>1000 && d.idata.colors==3;
@@ -546,17 +804,136 @@ struct DevelopRaw : LibRaw {
                 return result;
             }();
             params.cbrt=table.data();
+            if(raw.can_finish_on_gpu())params.abi=2;
             const int status=raw.compute(raw.compute_context,&d.image[0][0],&params);
+            if(status==2 && params.abi==2)throw ResidentReady{};
             if(status>0)return;
             if(status<0)throw LIBRAW_EXCEPTION_CANCELLED_BY_CALLBACK;
         }
         raw.ahd_interpolate();
     }
+    // Parallel equivalent of LibRaw copy_mem_image for the unrotated RGB
+    // layout used by FastCull. Let LibRaw handle every other output policy.
+    libraw_processed_image_t *pack_rgb(int *code) {
+        const auto &d=imgdata;
+        const auto &p=d.params;
+        int w=0,h=0,colors=0,bits=0;
+        get_mem_image_format(&w,&h,&colors,&bits);
+        if(!d.image || !dimensions(w,h) || w!=d.sizes.width || h!=d.sizes.height ||
+           d.sizes.flip!=0 || colors!=3 || (bits!=8 && bits!=16) ||
+           !p.no_auto_bright || p.bright!=1.f || !libraw_internal_data.output_data.histogram ||
+           size_t(w)*h<262144 || std::getenv("FASTCULL_LIBRAW_PACK"))
+            return dcraw_make_mem_image(code);
+        // With auto brightness disabled LibRaw uses white=0x2000, shifted by 3.
+        gamma_curve(p.gamm[0],p.gamm[1],2,65536);
+        const size_t bytes=size_t(w)*h*3*(bits/8);
+        auto *out=static_cast<libraw_processed_image_t*>(std::malloc(sizeof(libraw_processed_image_t)+bytes));
+        if(!out){*code=ENOMEM;return nullptr;}
+        std::memset(out,0,sizeof(*out));
+        out->type=LIBRAW_IMAGE_BITMAP;out->width=ushort(w);out->height=ushort(h);
+        out->colors=3;out->bits=ushort(bits);out->data_size=unsigned(bytes);
+        const auto *curve=d.color.curve;
+#ifdef _OPENMP
+#pragma omp parallel for schedule(static)
+#endif
+        for(int y=0;y<h;++y) {
+            const auto *src=d.image+size_t(y)*w;
+            if(bits==16){
+                auto *dst=reinterpret_cast<uint16_t*>(out->data)+size_t(y)*w*3;
+                for(int x=0;x<w;++x)for(int c=0;c<3;++c)
+                    dst[3*x+c]=curve[src[x][c]];
+            }else{
+                auto *dst=out->data+size_t(y)*w*3;
+                for(int x=0;x<w;++x)for(int c=0;c<3;++c)
+                    dst[3*x+c]=uint8_t(curve[src[x][c]]>>8);
+            }
+        }
+        *code=0;
+        return out;
+    }
     DevelopRaw() : LibRaw(LIBRAW_OPTIONS_NO_DATAERR_CALLBACK) { callbacks.pre_interpolate_cb=prepare_interpolate; }
     ~DevelopRaw(){recycle_datastream();mapping.reset();}
 };
+// Only use sensor compute after checking the actual embedded preview dimensions.
+// Each worker owns this decoder. Do not borrow the editor cache or its mutex.
+using FCWarmBayer=void(*)();
+static int decode_preview(const FCPathChar *path, int full, FCFrame *out, char *error,
+                          FCBayerCompute bayer, FCEntropyCompute entropy, void *context, FCWarmBayer warm) {
+    try {
+        memset(out,0,sizeof(*out));
+        // LibRaw embeds large camera tables; leave the worker stack for
+        // the decoder and the optional Rust/wgpu callbacks.
+        auto decoder=std::make_unique<DevelopRaw>();
+        auto &raw=*decoder;
+        raw.configure_preview(full ? bayer : nullptr, context);
+        raw.imgdata.rawparams.max_raw_memory_mb=1024;
+        auto &p=raw.imgdata.params;
+        p.user_flip=0; p.use_camera_wb=1;p.no_auto_bright=1;p.output_color=1;p.output_bps=8;
+        p.user_qual=3;p.half_size=full?0:1;
+        int code=open_camera(raw,path);
+        if (code) return fail(error,libraw_strerror(code));
+        if (!dimensions(raw.imgdata.sizes.width,raw.imgdata.sizes.height)) return fail(error,"RAW dimensions exceed 160 MP limit");
+        libraw_processed_image_t *image=nullptr;
+        if (!raw.unpack_thumb()) image=raw.dcraw_make_mem_thumb(&code);
+        unsigned w=image?image->width:0,h=image?image->height:0;
+        if (image && image->type==LIBRAW_IMAGE_JPEG && !jpeg_size(image->data,image->data_size,w,h)) {
+            LibRaw::dcraw_clear_mem(image);image=nullptr;w=h=0;
+        }
+        // Byte length is not a reliable proxy for resolution. Check additional
+        // previews whose dimensions are larger or absent from the metadata.
+        for (int i=1;i<raw.imgdata.thumbs_list.thumbcount;++i) {
+            const auto &candidate=raw.imgdata.thumbs_list.thumblist[i];
+            if (candidate.twidth && candidate.theight && uint64_t(candidate.twidth)*candidate.theight<=uint64_t(w)*h) continue;
+            if (raw.unpack_thumb_ex(i)) continue;
+            auto *next=raw.dcraw_make_mem_thumb(&code);
+            if (!next) continue;
+            unsigned nw=next->width,nh=next->height;
+            bool valid=next->type==LIBRAW_IMAGE_JPEG?jpeg_size(next->data,next->data_size,nw,nh):dimensions(nw,nh);
+            if (valid && uint64_t(nw)*nh>uint64_t(w)*h) {
+                if (image) LibRaw::dcraw_clear_mem(image);
+                image=next;w=nw;h=nh;
+            } else LibRaw::dcraw_clear_mem(next);
+        }
+        if (image && ((image->type!=LIBRAW_IMAGE_JPEG && image->type!=LIBRAW_IMAGE_BITMAP) ||
+            (image->type==LIBRAW_IMAGE_BITMAP && (image->bits!=8 || image->colors>4)))) {
+            LibRaw::dcraw_clear_mem(image);image=nullptr;
+        }
+        bool rendered=false;
+        if (!image || (full && (w+2<raw.imgdata.sizes.width || h+2<raw.imgdata.sizes.height))) {
+            if (image) LibRaw::dcraw_clear_mem(image);
+            image=nullptr;
+            configure_develop_threads();
+            // Overlap one-time shader compilation with unpacking. Cameras with
+            // a full-size JPEG never pay this cost.
+            if (full && warm && bayer && raw.imgdata.idata.filters>1000 && raw.imgdata.idata.colors==3)
+                warm();
+            code=full && entropy ? raw.unpack_compute(entropy,context) : raw.unpack();
+            if (code || (code=raw.dcraw_process())) return fail(error,libraw_strerror(code));
+            image=raw.pack_rgb(&code);rendered=true;
+            if (!image) return fail(error,libraw_strerror(code));
+            w=image->width;h=image->height;
+        }
+        if (!dimensions(w,h) || (image->type!=LIBRAW_IMAGE_JPEG && image->type!=LIBRAW_IMAGE_BITMAP)) {
+            LibRaw::dcraw_clear_mem(image);return fail(error,"Unsupported preview encoding or dimensions");
+        }
+        out->kind=image->type==LIBRAW_IMAGE_JPEG?1:2;
+        out->width=w;out->height=h;out->channels=image->colors;out->bits=image->bits;
+        out->rendered=rendered?1:0;out->len=image->data_size;out->data=image->data;out->owner=image;
+        return 0;
+    } catch(const std::exception &e) { return fail(error,e.what()); }
+      catch(...) { return fail(error,"LibRaw decode exception"); }
+}
+
+FC_EXPORT int fc_raw_decode(const FCPathChar *path, int full, FCFrame *out, char *error) {
+    return decode_preview(path,full,out,error,nullptr,nullptr,nullptr,nullptr);
+}
+FC_EXPORT int fc_raw_loupe_v1(const FCPathChar *path, FCFrame *out, char *error,
+                             FCBayerCompute bayer, FCEntropyCompute entropy, void *context, FCWarmBayer warm) {
+    return decode_preview(path,1,out,error,bayer,entropy,context,warm);
+}
 struct DevelopCache {
     std::unique_ptr<DevelopRaw> raw;
+    bool jxl=false;
     std::basic_string<FCPathChar> path;
     uint64_t bytes=0,stamp=0;
     unsigned width=0,height=0;
@@ -678,7 +1055,7 @@ FC_EXPORT int fc_raw_develop(const FCPathChar *path,const FCDevelopParams *param
     }catch(const std::exception &e){return fail(error,e.what());}catch(...){return fail(error,"LibRaw develop exception");}
 }
 
-static int develop_linear(const FCPathChar *path,const FCDevelopParams *params,FCFrame *out,FCLinearInfo *info,char *error,FCBayerCompute compute,void *compute_context,FCEntropyCompute entropy=nullptr,void *entropy_context=nullptr) {
+static int develop_linear(const FCPathChar *path,const FCDevelopParams *params,FCFrame *out,FCLinearInfo *info,char *error,FCBayerCompute compute,void *compute_context,FCEntropyCompute entropy=nullptr,void *entropy_context=nullptr,bool resident=false,const FCJxlSource *jxl=nullptr) {
     fc_last_dispatch_valid=false;
     if(!out||!info||!error||!path)return -1;
     std::memset(out,0,sizeof(*out));std::memset(info,0,sizeof(*info));
@@ -703,9 +1080,14 @@ static int develop_linear(const FCPathChar *path,const FCDevelopParams *params,F
     try {
         uint64_t bytes,stamp;
         if(!file_stamp(path,bytes,stamp))return fail(error,"Cannot read RAW file stamp");
-        const bool reused=linear_cache.raw&&linear_cache.path==path&&linear_cache.bytes==bytes&&linear_cache.stamp==stamp;
+        if(jxl && (!jxl->header || !jxl->decode || bytes<8 || bytes>64u*1024*1024 ||
+                   jxl->length!=bytes+(bytes&1) || params->max_edge))
+            return fail(error,"Invalid JPEG XL source");
+        const bool reused=linear_cache.raw&&linear_cache.jxl==bool(jxl)&&linear_cache.path==path&&linear_cache.bytes==bytes&&linear_cache.stamp==stamp;
+        linear_cache.jxl=bool(jxl);
         if(!reused){linear_cache.raw.reset(new DevelopRaw);linear_cache.path=path;linear_cache.bytes=bytes;linear_cache.stamp=stamp;}
         CacheAttempt attempt{linear_cache};auto &raw=*linear_cache.raw;ActiveDevelop active(raw);
+        raw.allow_resident=resident && !params->max_edge;
         raw.set_compute(params->max_edge?nullptr:compute,compute_context);
         configure_develop_threads();
         raw.clearCancelFlag();raw.set_progress_handler(develop_progress,&context);
@@ -719,8 +1101,15 @@ static int develop_linear(const FCPathChar *path,const FCDevelopParams *params,F
         p.highlight=1;std::memset(p.user_mul,0,sizeof(p.user_mul));
         auto started=std::chrono::steady_clock::now();int code=0;
         if(!reused){
-            raw.mapping.open(path,bytes);
-            code=open_camera(raw,path,raw.mapping.data,raw.mapping.length);if(code)return fail(error,libraw_strerror(code));
+            if(jxl)code=open_camera(raw,path,jxl->header,jxl->length);
+            else{
+                raw.mapping.open(path,bytes);
+                code=open_camera(raw,path,raw.mapping.data,raw.mapping.length);
+            }
+            if(code){
+                fail(error,libraw_strerror(code));
+                return jxl && code!=LIBRAW_CANCELLED_BY_CALLBACK && !context.cancelled()?FC_JXL_RETRY_FILE:-1;
+            }
             if(!dimensions(raw.imgdata.sizes.width,raw.imgdata.sizes.height))return fail(error,"RAW dimensions exceed 160 MP limit");
             linear_cache.basis={};linear_cache.basis.abi=1;
             linear_cache.basis.orientation=orientation(raw.imgdata.sizes.flip);
@@ -740,8 +1129,12 @@ static int develop_linear(const FCPathChar *path,const FCDevelopParams *params,F
         info->open_ms=std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-started).count();
         if(context.cancelled())return fail(error,"Linear RAW develop cancelled");
         if(!reused){
-            started=std::chrono::steady_clock::now();code=raw.unpack_compute(entropy,entropy_context);
-            if(code)return fail(error,libraw_strerror(code));
+            started=std::chrono::steady_clock::now();
+            code=raw.unpack_compute(entropy,entropy_context,jxl?jxl->length:0);
+            if(code){
+                fail(error,libraw_strerror(code));
+                return jxl && code!=LIBRAW_CANCELLED_BY_CALLBACK && !context.cancelled()?FC_JXL_RETRY_FILE:-1;
+            }
             info->unpack_ms=std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-started).count();
             raw.recycle_datastream();
             raw.mapping.reset();
@@ -749,7 +1142,14 @@ static int develop_linear(const FCPathChar *path,const FCDevelopParams *params,F
             publish_dispatch_reason(FC_DISPATCH_REUSED);
         }
         if(context.cancelled())return fail(error,"Linear RAW develop cancelled");
-        started=std::chrono::steady_clock::now();code=raw.dcraw_process();
+        started=std::chrono::steady_clock::now();
+        bool on_gpu=false;
+        try { raw.try_linear_sensor(); code=raw.dcraw_process(); }
+        catch(const DevelopRaw::ResidentReady &) { on_gpu=true; }
+        catch(const LibRaw_exceptions &e) {
+            if(e==LIBRAW_EXCEPTION_CANCELLED_BY_CALLBACK)return fail(error,"Linear RAW develop cancelled");
+            throw;
+        }
         if(code)return fail(error,libraw_strerror(code));
         if(context.cancelled())return fail(error,"Linear RAW develop cancelled");
         const auto &color=raw.imgdata.color;
@@ -766,7 +1166,15 @@ static int develop_linear(const FCPathChar *path,const FCDevelopParams *params,F
         info->baseline_exposure=std::isfinite(baseline)&&std::abs(baseline)<=16?baseline:0.;
         std::snprintf(info->make,sizeof(info->make),"%s",raw.imgdata.idata.make);
         std::snprintf(info->model,sizeof(info->model),"%s",raw.imgdata.idata.model);
-        auto *image=raw.dcraw_make_mem_image(&code);
+        if(on_gpu){
+            // No histogram or identity gamma packing is needed. CacheAttempt
+            // discards this partially processed LibRaw instance on return.
+            out->kind=3;out->width=raw.imgdata.sizes.width;out->height=raw.imgdata.sizes.height;
+            out->channels=3;out->bits=16;out->rendered=1;
+            info->process_ms=std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-started).count();
+            return 0;
+        }
+        auto *image=raw.pack_rgb(&code);
         if(!image)return fail(error,libraw_strerror(code));
         if(context.cancelled()){
             LibRaw::dcraw_clear_mem(image);return fail(error,"Linear RAW develop cancelled");
@@ -788,6 +1196,13 @@ FC_EXPORT int fc_raw_develop_linear_gpu(const FCPathChar *path,const FCDevelopPa
 }
 FC_EXPORT int fc_raw_develop_linear_compute(const FCPathChar *path,const FCDevelopParams *params,FCFrame *out,FCLinearInfo *info,char *error,FCBayerCompute compute,void *compute_context,FCEntropyCompute entropy,void *entropy_context) {
     return develop_linear(path,params,out,info,error,compute,compute_context,entropy,entropy_context);
+}
+FC_EXPORT int fc_raw_develop_resident_v1(const FCPathChar *path,const FCDevelopParams *params,FCFrame *out,FCLinearInfo *info,char *error,FCBayerCompute compute,void *compute_context,FCEntropyCompute entropy,void *entropy_context) {
+    return develop_linear(path,params,out,info,error,compute,compute_context,entropy,entropy_context,true);
+}
+FC_EXPORT int fc_raw_develop_jxl_v1(const FCPathChar *path,const FCDevelopParams *params,FCFrame *out,FCLinearInfo *info,char *error,FCBayerCompute compute,void *compute_context,const FCJxlSource *source) {
+    if(!source || !error)return -1;
+    return develop_linear(path,params,out,info,error,compute,compute_context,source->decode,source->context,true,source);
 }
 // Audit hook: what the last linear develop on this thread used for unpacking.
 FC_EXPORT int fc_raw_last_unpack_dispatch(FCEntropyDispatch *out) {

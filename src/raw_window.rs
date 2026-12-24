@@ -1,5 +1,6 @@
 //! Modeless RAW editor process and typed save receipts. Photo/Adobe I/O never
 //! runs on the culler's event thread. Only the parent owns LR session revisions.
+use crate::raw_editor::Prime;
 use anyhow::{Context, Result, ensure};
 use eframe::egui;
 use fastcull::{
@@ -26,6 +27,7 @@ pub struct Request {
     pub source: PathBuf,
     pub receipt: PathBuf,
     pub catalog: Option<(PathBuf, String)>,
+    catalog_exposure: Option<i32>,
 }
 fn decode_path(text: &str) -> Result<PathBuf> {
     Ok(PathBuf::from(fastcull::handoff::decode(text)?))
@@ -41,6 +43,7 @@ impl Request {
             source: PathBuf::new(),
             receipt: PathBuf::new(),
             catalog: None,
+            catalog_exposure: None,
         }
     }
     fn write(&self, path: &Path) -> Result<()> {
@@ -50,10 +53,14 @@ impl Request {
             .map(|(p, id)| -> Result<_> { Ok((encode_path(p)?, fastcull::handoff::encode(id))) })
             .transpose()?
             .unwrap_or(("-".into(), "-".into()));
+        let (version, ev) = match self.catalog_exposure {
+            Some(value) => (2, format!("{value}\n")),
+            None => (1, String::new()),
+        };
         fs::write(
             path,
             format!(
-                "FASTCULL_RAW_WINDOW_V1\n{}\n{}\n{mailbox}\n{id}\n",
+                "FASTCULL_RAW_WINDOW_V{version}\n{}\n{}\n{mailbox}\n{id}\n{ev}",
                 encode_path(&self.source)?,
                 encode_path(&self.receipt)?
             ),
@@ -64,11 +71,19 @@ impl Request {
         ensure!(fs::metadata(path)?.len() < 65536, "RAW 窗口请求过大");
         let text = fs::read_to_string(path)?;
         let lines: Vec<_> = text.lines().collect();
-        ensure!(
-            lines.len() == 5 && lines[0] == "FASTCULL_RAW_WINDOW_V1",
-            "无效 RAW 窗口请求"
-        );
+        let catalog_exposure = match lines.as_slice() {
+            ["FASTCULL_RAW_WINDOW_V1", _, _, _, _] => None,
+            ["FASTCULL_RAW_WINDOW_V2", _, _, mailbox, id, value]
+                if *mailbox != "-" && *id != "-" =>
+            {
+                let ev = value.parse::<i32>()?;
+                ensure!((-5_000_000..=5_000_000).contains(&ev), "选片曝光超出范围");
+                Some(ev)
+            }
+            _ => anyhow::bail!("无效 RAW 窗口请求"),
+        };
         let request = Self {
+            catalog_exposure,
             source: decode_path(lines[1])?,
             receipt: decode_path(lines[2])?,
             catalog: if lines[3] == "-" && lines[4] == "-" {
@@ -83,7 +98,7 @@ impl Request {
         );
         ensure!(
             crate::raw_editor::supported(&request.source),
-            "RAW 编辑支持 ARW/NEF/DNG"
+            "RAW 编辑支持 ARW/NEF/CR2/DNG"
         );
         Ok(request)
     }
@@ -159,13 +174,15 @@ pub enum Event {
 struct Open {
     path: PathBuf,
     index: usize,
+    catalog_exposure: Option<i32>,
     catalog: Option<(PathBuf, String)>,
     ctx: egui::Context,
     started: std::time::SystemTime,
 }
 enum Message {
     Open(Open),
-    Prewarm,
+    Prewarm(Option<PathBuf>),
+    Release,
     Drain(mpsc::Sender<std::result::Result<(), String>>),
 }
 struct Worker {
@@ -190,6 +207,7 @@ impl Windows {
         path: PathBuf,
         index: usize,
         catalog: Option<(PathBuf, String)>,
+        catalog_exposure: Option<i32>,
         ctx: &egui::Context,
     ) {
         if self.busy.swap(true, Ordering::AcqRel) {
@@ -206,6 +224,7 @@ impl Windows {
             .send(Message::Open(Open {
                 path,
                 index,
+                catalog_exposure: catalog_exposure.filter(|_| catalog.is_some()),
                 catalog,
                 ctx: ctx.clone(),
                 started: std::time::SystemTime::now(),
@@ -218,7 +237,7 @@ impl Windows {
     /// Start the session-scoped editor process ahead of the first open. The
     /// hidden editor creates the window, GPU device and display pipelines once;
     /// a later open is submitted through the same private stdin pipe.
-    pub fn prewarm(&self) {
+    pub fn prewarm(&self, path: Option<&Path>) {
         #[cfg(windows)]
         {
             if std::env::var("FASTCULL_RAW_PREWARM").is_ok_and(|v| v == "0") {
@@ -229,8 +248,19 @@ impl Windows {
                 *worker = Some(start(self.session.clone(), self.busy.clone()));
             }
             if let Some(worker) = worker.as_ref() {
-                let _ = worker.send.send(Message::Prewarm);
+                // Catalog settings arrive via LR's export mailbox only after
+                // the explicit open. Never speculate with a different recipe.
+                let catalog = self.session.as_ref().and_then(|s| s.raw_settings_source());
+                let source = path.filter(|_| catalog.is_none()).map(Path::to_owned);
+                let _ = worker.send.send(Message::Prewarm(source));
             }
+        }
+        #[cfg(not(windows))]
+        let _ = path;
+    }
+    pub fn release_prime(&self) {
+        if let Some(worker) = self.worker.lock().unwrap().as_ref() {
+            let _ = worker.send.send(Message::Release);
         }
     }
     pub fn busy(&self) -> bool {
@@ -347,7 +377,9 @@ fn consume_receipts(
 }
 fn launch(job: Open, server: &mut Option<Arc<Mutex<Child>>>) -> Result<Active> {
     ensure!(job.path.is_file(), "RAW 文件不存在：{}", job.path.display());
-    let root = platform::data_directory().join("raw-editor/windows");
+    let root = std::env::var_os("FASTCULL_RAW_EDIT_SMOKE_DIR")
+        .map(|dir| PathBuf::from(dir).join("windows"))
+        .unwrap_or_else(|| platform::data_directory().join("raw-editor/windows"));
     fs::create_dir_all(&root)?;
     let directory = tempfile::Builder::new()
         .prefix("editor-")
@@ -355,6 +387,7 @@ fn launch(job: Open, server: &mut Option<Arc<Mutex<Child>>>) -> Result<Active> {
     let request = Request {
         source: std::path::absolute(job.path)?,
         receipt: directory.path().join("saved.txt"),
+        catalog_exposure: job.catalog_exposure,
         catalog: job.catalog,
     };
     let input = directory.path().join("request.txt");
@@ -462,6 +495,19 @@ fn spawn_idle() -> Result<Arc<Mutex<Child>>> {
 fn spawn_idle() -> Result<Arc<Mutex<Child>>> {
     anyhow::bail!("RAW editor prewarm is Windows-only")
 }
+fn send_prime(server: &Arc<Mutex<Child>>, source: Option<&Path>) -> Result<()> {
+    let mut child = server.lock().unwrap();
+    let pipe = child.stdin.as_mut().context("RAW editor pipe closed")?;
+    match source {
+        Some(source) => writeln!(
+            pipe,
+            "prime {}",
+            encode_path(&std::path::absolute(source)?)?
+        )?,
+        None => writeln!(pipe, "release")?,
+    }
+    Ok(())
+}
 fn start(session: Option<Arc<Session>>, busy: Arc<AtomicBool>) -> Worker {
     let (send, jobs) = mpsc::channel();
     let (events, receive) = mpsc::channel();
@@ -470,10 +516,12 @@ fn start(session: Option<Arc<Session>>, busy: Arc<AtomicBool>) -> Worker {
         .spawn(move || {
             let mut active: Vec<Active> = Vec::new();
             let mut server = None;
+            let mut prime_at: Option<std::time::Instant> = None;
             let mut drain = None;
             loop {
                 match jobs.recv_timeout(Duration::from_millis(100)) {
                     Ok(Message::Open(job)) => {
+                        prime_at = None;
                         let ctx = job.ctx.clone();
                         let result = if active.iter().any(|a| a.request.source == job.path) {
                             Err(anyhow::anyhow!("该照片已在 RAW 编辑窗口中打开"))
@@ -489,7 +537,10 @@ fn start(session: Option<Arc<Session>>, busy: Arc<AtomicBool>) -> Worker {
                             }
                         }
                     }
-                    Ok(Message::Prewarm) => {
+                    Ok(Message::Prewarm(source)) => {
+                        if !active.is_empty() || drain.is_some() {
+                            continue;
+                        }
                         let alive = server.as_ref().is_some_and(|child| {
                             child.lock().unwrap().try_wait().ok().flatten().is_none()
                         });
@@ -505,6 +556,18 @@ fn start(session: Option<Arc<Session>>, busy: Arc<AtomicBool>) -> Worker {
                                 }
                                 Err(error) => log::warn!("RAW prewarm failed: {error:#}"),
                             }
+                        }
+                        if let (Some(child), Some(path)) = (&server, source)
+                            && send_prime(child, Some(&path)).is_ok()
+                        {
+                            prime_at = Some(std::time::Instant::now());
+                        }
+                    }
+                    Ok(Message::Release) => {
+                        if prime_at.take().is_some()
+                            && let Some(child) = &server
+                        {
+                            let _ = send_prime(child, None);
                         }
                     }
                     Ok(Message::Drain(sender)) => {
@@ -524,11 +587,28 @@ fn start(session: Option<Arc<Session>>, busy: Arc<AtomicBool>) -> Worker {
                     }
                     Err(mpsc::RecvTimeoutError::Timeout) => {}
                 }
+                if prime_at.is_some_and(|start| start.elapsed() >= Duration::from_secs(30)) {
+                    prime_at = None;
+                    if let Some(child) = &server {
+                        let _ = send_prime(child, None);
+                    }
+                }
                 let had_active = !active.is_empty();
                 active.retain_mut(|a| {
                     let status = a.child.lock().unwrap().try_wait();
-                    a.done = a.request.receipt.with_file_name("closed.txt").is_file()
-                        || status.as_ref().map_or(true, |s| s.is_some());
+                    let closed = a.request.receipt.with_file_name("closed.txt").is_file();
+                    if cfg!(windows)
+                        && !a.done
+                        && !closed
+                        && drain.is_none()
+                        && status.as_ref().is_ok_and(|s| s.is_some())
+                    {
+                        let _ = events.send(Event::Error(
+                            "RAW 窗口意外退出，未收到关闭确认。请检查照片的调整后重新打开。".into(),
+                        ));
+                        a.ctx.request_repaint();
+                    }
+                    a.done = closed || status.as_ref().map_or(true, |s| s.is_some());
                     let result = status.map_err(anyhow::Error::from).and_then(|_| {
                         consume_receipts(
                             &a.request,
@@ -593,6 +673,20 @@ fn start(session: Option<Arc<Session>>, busy: Arc<AtomicBool>) -> Worker {
     Worker { send, receive }
 }
 
+enum Input {
+    Open(PathBuf),
+    Prepare(PathBuf),
+    Release,
+}
+fn parse_input(line: &str) -> Result<Input> {
+    if line == "release" {
+        Ok(Input::Release)
+    } else if let Some(path) = line.strip_prefix("prime ") {
+        Ok(Input::Prepare(decode_path(path)?))
+    } else {
+        Ok(Input::Open(decode_path(line)?))
+    }
+}
 struct App {
     request: Request,
     load: mpsc::Receiver<Result<crate::raw_editor::Editor, String>>,
@@ -602,7 +696,8 @@ struct App {
     allow_close: bool,
     close_pending: bool,
     pending_receipts: VecDeque<Updates>,
-    server: Option<mpsc::Receiver<Option<PathBuf>>>,
+    server: Option<mpsc::Receiver<Option<Input>>>,
+    prime: Option<Prime>,
     idle: bool,
     idle_hidden: bool,
     shutdown: bool,
@@ -620,16 +715,39 @@ fn load(
     request: &Request,
     ctx: &egui::Context,
     gpu: Option<Arc<crate::raw_preview::Preview>>,
+    prime: Option<Prime>,
 ) -> mpsc::Receiver<Result<crate::raw_editor::Editor, String>> {
     let (send, receive) = mpsc::channel();
     let ctx = ctx.clone();
     let source = request.source.clone();
     let catalog = request.catalog.clone();
+    let exposure = request.catalog_exposure;
     thread::Builder::new()
         .name("raw-window-load".into())
         .spawn(move || {
-            let result = crate::raw_editor::Editor::new(source, &ctx, gpu, catalog)
-                .map_err(|e| format!("{e:#}"));
+            let prime = if catalog.is_none() && gpu.is_some() {
+                prime
+                    .filter(|p| p.matches(&source))
+                    .or_else(|| Prime::start(&source, false))
+            } else {
+                None
+            };
+            let result = match prime {
+                Some(prime) => crate::raw_editor::Editor::with_prime(
+                    source,
+                    &ctx,
+                    gpu,
+                    catalog,
+                    0,
+                    Some(prime),
+                ),
+                None => crate::raw_editor::Editor::new(source, &ctx, gpu, catalog),
+            }
+            .map(|mut editor| {
+                editor.catalog_exposure = exposure;
+                editor
+            })
+            .map_err(|e| format!("{e:#}"));
             let _ = send.send(result);
             ctx.request_repaint();
         })
@@ -641,39 +759,58 @@ impl eframe::App for App {
         crate::appearance::sync_native_theme(ctx);
         let mut resumed = false;
         if let Some(server) = &self.server {
-            match server.try_recv() {
-                Ok(Some(path)) if self.idle => match Request::read(&path) {
-                    Ok(request) => {
-                        self.request = request;
-                        self.error = None;
-                        self.idle = false;
-                        resumed = true;
-                        self.close_pending = false;
-                        self.load = load(&self.request, ctx, self.preview.clone());
-                        ctx.send_viewport_cmd(egui::ViewportCommand::Title(editor_title(
-                            &self.request,
-                        )));
-                        ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
-                        ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
-                        log::info!("RAW server reused pid={}", std::process::id());
-                        fastcull::raw_trace::event("server_reused", Vec::new());
+            // Several pipe messages can share one WM_PAINT on a hidden HWND.
+            loop {
+                match server.try_recv() {
+                    Ok(Some(Input::Prepare(path))) => {
+                        if self.idle && self.preview.is_some() && !self.shutdown {
+                            self.prime = None;
+                            self.prime = Prime::start(&path, true);
+                        }
                     }
-                    Err(error) => {
-                        self.error = Some(format!("RAW 请求失败：{error:#}"));
+                    Ok(Some(Input::Release)) => self.prime = None,
+                    Ok(Some(Input::Open(path))) if self.idle => match Request::read(&path) {
+                        Ok(request) => {
+                            self.request = request;
+                            self.error = None;
+                            self.idle = false;
+                            resumed = true;
+                            self.close_pending = false;
+                            self.load =
+                                load(&self.request, ctx, self.preview.clone(), self.prime.take());
+                            ctx.send_viewport_cmd(egui::ViewportCommand::Title(editor_title(
+                                &self.request,
+                            )));
+                            ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
+                            ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+                            log::info!("RAW server reused pid={}", std::process::id());
+                            fastcull::raw_trace::event("server_reused", Vec::new());
+                        }
+                        Err(error) => {
+                            // No validated request means no safe receipt path.
+                            // Retire the idle server so the parent unlocks and
+                            // starts a fresh one on the next click.
+                            log::error!("RAW 请求失败：{error:#}");
+                            self.prime = None;
+                            self.shutdown = true;
+                            break;
+                        }
+                    },
+                    Ok(None) | Err(mpsc::TryRecvError::Disconnected) => {
+                        if !self.shutdown {
+                            log::info!("RAW server shutdown pid={}", std::process::id());
+                            fastcull::raw_trace::event("server_shutdown", Vec::new());
+                        }
+                        self.shutdown = true;
+                        self.close_pending = true;
+                        self.prime = None;
+                        break;
                     }
-                },
-                Ok(None) | Err(mpsc::TryRecvError::Disconnected) => {
-                    if !self.shutdown {
-                        log::info!("RAW server shutdown pid={}", std::process::id());
-                        fastcull::raw_trace::event("server_shutdown", Vec::new());
+                    Ok(Some(_)) => {
+                        self.error = Some("RAW 窗口仍在编辑上一张照片".into());
                     }
-                    self.shutdown = true;
-                    self.close_pending = true;
+                    Err(mpsc::TryRecvError::Empty) => break,
                 }
-                Ok(Some(_)) => {
-                    self.error = Some("RAW 窗口仍在编辑上一张照片".into());
-                }
-                Err(mpsc::TryRecvError::Empty) => {}
             }
         }
         // A final editor frame may have queued Close again while autosave was
@@ -715,36 +852,54 @@ impl eframe::App for App {
             }
             return;
         }
-        if let Ok(result) = self.load.try_recv() {
-            match result {
-                Ok(editor) => self.editor = Some(editor),
-                Err(error) => self.error = Some(error),
+        if self.editor.is_none() && self.error.is_none() {
+            match self.load.try_recv() {
+                Ok(Ok(editor)) => self.editor = Some(editor),
+                Ok(Err(error)) => self.error = Some(error),
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    self.error = Some("读取 RAW 的后台任务已停止".into());
+                }
+                Err(mpsc::TryRecvError::Empty) => {}
             }
         }
         if let Some(editor) = &mut self.editor {
-            match editor.show(ctx) {
-                crate::raw_editor::Action::Saved(saved) => {
-                    if let Some(revision) = editor.saved_revision() {
-                        fastcull::raw_trace::event("save_receipt_queued", revision.fields());
-                    }
-                    self.pending_receipts.push_back(saved.1.clone());
-                    match self.flush_receipts() {
-                        Ok(()) => self.error = None,
-                        Err(error) => {
-                            self.error = Some(format!("XMP 已保存，但回执失败：{error:#}"))
-                        }
-                    }
+            let response = editor.show(ctx);
+            if let Some(updates) = response.saved {
+                if let Some(revision) = editor.saved_revision() {
+                    fastcull::raw_trace::event("save_receipt_queued", revision.fields());
                 }
-                crate::raw_editor::Action::Cancel => {
+                self.pending_receipts.push_back(updates);
+                match self.flush_receipts() {
+                    Ok(()) => self.error = None,
+                    Err(error) => self.error = Some(format!("XMP 已保存，但回执失败：{error:#}")),
+                }
+            }
+            match response.action {
+                crate::raw_editor::Action::Close => {
                     self.close_pending = true;
                 }
-                crate::raw_editor::Action::Reload => {
+                crate::raw_editor::Action::Reload if self.pending_receipts.is_empty() => {
                     self.editor = None;
                     self.error = None;
-                    self.load = load(&self.request, ctx, self.preview.clone());
+                    self.load = load(&self.request, ctx, self.preview.clone(), None);
                 }
-                crate::raw_editor::Action::None => {}
+                _ => {}
             }
+        } else if let Some(error) = self.error.clone() {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                ui.heading("无法打开 RAW");
+                ui.label(self.request.source.display().to_string());
+                ui.colored_label(ui.visuals().error_fg_color, error);
+                ui.horizontal(|ui| {
+                    if ui.button("重新读取").clicked() {
+                        self.error = None;
+                        self.load = load(&self.request, ctx, self.preview.clone(), None);
+                    }
+                    if ui.button("返回选片器").clicked() {
+                        self.close_pending = true;
+                    }
+                });
+            });
         } else {
             egui::CentralPanel::default().show(ctx, |ui| {
                 ui.heading("RAW 编辑");
@@ -804,15 +959,24 @@ impl eframe::App for App {
                 }
             }
         }
-        if let Some(error) = &self.error {
-            egui::Window::new("RAW 编辑提示").show(ctx, |ui| {
+        if self.editor.is_some()
+            && let Some(error) = self.error.clone()
+        {
+            egui::Modal::new(egui::Id::new("raw-save-error")).show(ctx, |ui| {
+                ui.heading("RAW 编辑提示");
                 ui.colored_label(ui.visuals().error_fg_color, error);
-                if ui.button("重试保存并关闭").clicked() {
-                    if let Some(editor) = &mut self.editor {
-                        editor.retry_save();
+                ui.horizontal(|ui| {
+                    if ui.button("返回编辑").clicked() {
+                        self.error = None;
                     }
-                    self.close_pending = true;
-                }
+                    if ui.button("重试保存并关闭").clicked() {
+                        if let Some(editor) = &mut self.editor {
+                            editor.retry_save();
+                        }
+                        self.error = None;
+                        self.close_pending = true;
+                    }
+                });
             });
         }
     }
@@ -855,13 +1019,36 @@ pub fn run_idle() -> Result<()> {
     run_window(None, true, false)
 }
 fn run_window(request: Option<Request>, persistent: bool, visible: bool) -> Result<()> {
+    // On a cold explicit open, overlap file I/O and unpack with eframe/DX12
+    // startup. Only the GPU stages need to wait for the graphics device.
+    #[cfg(any(windows, target_os = "macos"))]
+    let prime = request
+        .as_ref()
+        .filter(|r| r.catalog.is_none())
+        .and_then(|r| {
+            fastcull::raw_compute::expect_editor_device();
+            Prime::start(&r.source, false)
+        });
+    #[cfg(not(any(windows, target_os = "macos")))]
+    let prime = None;
     let title = request
         .as_ref()
         .map(editor_title)
         .unwrap_or_else(|| "FastCull RAW 编辑".into());
+    let size = if std::env::var_os("FASTCULL_RAW_EDIT_SMOKE_DIR").is_some() {
+        std::env::var("FASTCULL_RAW_SMOKE_SIZE").ok().and_then(|s| {
+            let (w, h) = s.split_once('x')?;
+            Some([
+                w.parse::<u16>().ok()?.clamp(850, 3840) as f32,
+                h.parse::<u16>().ok()?.clamp(650, 2160) as f32,
+            ])
+        })
+    } else {
+        None
+    };
     let options = crate::graphics::native_options(
         egui::ViewportBuilder::default()
-            .with_inner_size([1280., 850.])
+            .with_inner_size(size.unwrap_or([1280., 850.]))
             .with_min_inner_size([850., 650.])
             .with_visible(visible),
     );
@@ -896,7 +1083,7 @@ fn run_window(request: Option<Request>, persistent: bool, visible: bool) -> Resu
                             let Ok(line) = line else {
                                 break;
                             };
-                            let Ok(path) = decode_path(&line) else {
+                            let Ok(path) = parse_input(&line) else {
                                 break;
                             };
                             if send.send(Some(path)).is_err() {
@@ -941,7 +1128,7 @@ fn run_window(request: Option<Request>, persistent: bool, visible: bool) -> Resu
                 cc.egui_ctx.request_repaint();
             }
             let load = match &request {
-                Some(request) => load(request, &cc.egui_ctx, preview.clone()),
+                Some(request) => load(request, &cc.egui_ctx, preview.clone(), prime),
                 None => mpsc::channel().1,
             };
             Ok(Box::new(App {
@@ -954,6 +1141,7 @@ fn run_window(request: Option<Request>, persistent: bool, visible: bool) -> Resu
                 close_pending: false,
                 pending_receipts: VecDeque::new(),
                 server,
+                prime: None,
                 idle,
                 idle_hidden: false,
                 shutdown: false,
@@ -991,6 +1179,7 @@ mod tests {
                 },
             ]),
             server: None,
+            prime: None,
             idle: false,
             idle_hidden: false,
             shutdown: false,
@@ -1022,6 +1211,7 @@ mod tests {
         windows.open(
             PathBuf::from("missing-photo-for-test.ARW"),
             0,
+            None,
             None,
             &egui::Context::default(),
         );
@@ -1111,8 +1301,27 @@ mod tests {
             source,
             receipt: directory.path().join("saved.txt"),
             catalog: None,
+            catalog_exposure: None,
         };
         (directory, request, session, manifest)
+    }
+    #[test]
+    fn cull_raw_window_preserves_explicit_zero_and_accepts_unedited_v1_requests() {
+        let (dir, mut request, _, _) = fixture();
+        let path = dir.path().join("request.txt");
+        request.write(&path).unwrap();
+        assert_eq!(Request::read(&path).unwrap().catalog_exposure, None);
+        request.catalog = Some((dir.path().join("lr"), "session".into()));
+        for ev in [0, 1_333_333, -5_000_000, 5_000_000] {
+            request.catalog_exposure = Some(ev);
+            request.write(&path).unwrap();
+            let received = Request::read(&path).unwrap();
+            assert_eq!(received.catalog_exposure, Some(ev));
+            assert_eq!(received.catalog, request.catalog);
+        }
+        request.catalog_exposure = Some(5_000_001);
+        request.write(&path).unwrap();
+        assert!(Request::read(&path).is_err());
     }
     #[test]
     fn sequential_receipts_preserve_different_fields_before_the_first_poll() {
@@ -1306,6 +1515,7 @@ mod tests {
                 source: parent.path().join("photo.ARW"),
                 receipt: path.join("saved.txt"),
                 catalog: None,
+                catalog_exposure: None,
             },
             index: 0,
             directory: Some(directory),

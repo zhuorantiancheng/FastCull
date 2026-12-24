@@ -2,7 +2,7 @@
   #error Payload must name the staged Windows distribution
 #endif
 #ifndef Version
-  #define Version "2.11.0"
+  #define Version "2.12.0"
 #endif
 
 [Setup]

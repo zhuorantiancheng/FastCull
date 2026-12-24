@@ -8,9 +8,77 @@ pub struct Bayer<'a> {
     pub xyz: [[f32; 4]; 3],
     pub cube_root: &'a [f32],
 }
+/// Unrotated camera values, before noise reduction. Each buffer contains
+/// whole rows, with no padding. Kept only until the scene pass completes.
+pub(crate) struct CameraStripes {
+    pub(super) buffers: Vec<wgpu::Buffer>,
+    pub(super) device: wgpu::Device,
+    pub(crate) size: [usize; 2],
+    pub(crate) factor: f32,
+}
+
+pub(crate) fn camera_stripes(
+    b: &Bayer<'_>,
+    cancelled: &(dyn Fn() -> bool + Sync),
+) -> Result<Option<CameraStripes>> {
+    if !(4_000_000..=60_000_000).contains(&b.image.len())
+        || std::env::var("FASTCULL_RAW_RESIDENT").is_ok_and(|v| v == "0")
+        || std::env::var("FASTCULL_RAW_COMPUTE").is_ok_and(|v| v == "cpu")
+        || std::env::var("FASTCULL_RAW_DEMOSAIC").is_ok_and(|v| v == "cpu")
+    {
+        return Ok(None);
+    }
+    let Some(ctx) = editor_context() else {
+        return Ok(None);
+    };
+    let limit = ctx.device.limits().max_texture_dimension_2d as usize;
+    if b.width.max(b.height) > limit || b.width.min(b.height) < 16 {
+        return Ok(None);
+    }
+    let started = std::time::Instant::now();
+    let mut buffers = Vec::new();
+    ctx.run_demosaic(b, cancelled, Some(&mut buffers))?;
+    log::info!(
+        "RAW GPU camera {}x{} filters={} ms={:.3} full_readback_bytes=0",
+        b.width,
+        b.height,
+        b.filters,
+        started.elapsed().as_secs_f64() * 1000.
+    );
+    Ok(Some(CameraStripes {
+        buffers,
+        device: ctx.device.clone(),
+        size: [b.width, b.height],
+        factor: 1.,
+    }))
+}
 pub(super) struct Pipelines {
     layout: wgpu::BindGroupLayout,
     stages: [wgpu::ComputePipeline; 4],
+}
+
+struct PendingStripe {
+    pixels: std::ops::Range<usize>,
+    buffer: wgpu::Buffer,
+    submission: wgpu::SubmissionIndex,
+    ready: std::sync::mpsc::Receiver<Result<(), wgpu::BufferAsyncError>>,
+}
+
+impl PendingStripe {
+    fn collect(self, device: &wgpu::Device, result: &mut [[u16; 4]]) -> Result<()> {
+        device.poll(wgpu::PollType::Wait {
+            submission_index: Some(self.submission),
+            timeout: Some(Duration::from_secs(10)),
+        })?;
+        self.ready.recv_timeout(Duration::from_secs(1))??;
+        let bytes = (self.pixels.len() * 8) as u64;
+        {
+            let mapped = self.buffer.slice(..bytes).get_mapped_range();
+            result[self.pixels].copy_from_slice(bytemuck::cast_slice(&mapped));
+        }
+        self.buffer.unmap();
+        Ok(())
+    }
 }
 impl Context {
     pub(super) fn prewarm_demosaic(&self) -> Result<()> {
@@ -86,6 +154,14 @@ impl Context {
         b: &Bayer<'_>,
         cancelled: &(dyn Fn() -> bool + Sync),
     ) -> Result<Vec<[u16; 4]>> {
+        self.run_demosaic(b, cancelled, None)
+    }
+    fn run_demosaic(
+        &self,
+        b: &Bayer<'_>,
+        cancelled: &(dyn Fn() -> bool + Sync),
+        resident: Option<&mut Vec<wgpu::Buffer>>,
+    ) -> Result<Vec<[u16; 4]>> {
         ensure!(
             b.width >= 16
                 && b.height >= 16
@@ -94,22 +170,43 @@ impl Context {
             "invalid Bayer dimensions"
         );
         ensure!(
-            b.cube_root.len() == 65536
-                && b.xyz
-                    .iter()
-                    .flatten()
-                    .chain(b.cube_root)
-                    .all(|v| v.is_finite()),
+            (b.filters == 0 && resident.is_some())
+                || b.cube_root.len() == 65536
+                    && b.xyz
+                        .iter()
+                        .flatten()
+                        .chain(b.cube_root)
+                        .all(|v| v.is_finite()),
             "invalid AHD colour data"
         );
         ensure!(!cancelled(), "已取消 GPU 去马赛克");
         let _gate = self.gate.lock().unwrap();
-        let p = self.ahd_pipelines()?;
+        let p = if b.filters == 0 {
+            None
+        } else {
+            Some(self.ahd_pipelines()?)
+        };
         let d = &self.device;
         d.push_error_scope(wgpu::ErrorFilter::OutOfMemory);
         d.push_error_scope(wgpu::ErrorFilter::Validation);
         d.push_error_scope(wgpu::ErrorFilter::Internal);
-        let result = self.ahd_stripes(b, cancelled, p);
+        let result = if let Some(p) = p {
+            self.ahd_stripes(b, cancelled, p, resident)
+        } else {
+            let buffers = resident.context("missing linear DNG destination");
+            buffers.and_then(|buffers| {
+                for rows in b.image.chunks(384 * b.width) {
+                    ensure!(!cancelled(), "已取消线性 DNG 上传");
+                    crate::raw_trace::add_h2d(std::mem::size_of_val(rows) as u64);
+                    buffers.push(d.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                        label: Some("linear DNG camera stripe"),
+                        contents: bytemuck::cast_slice(rows),
+                        usage: wgpu::BufferUsages::COPY_SRC,
+                    }));
+                }
+                Ok(Vec::new())
+            })
+        };
         let internal = pollster::block_on(d.pop_error_scope());
         let validation = pollster::block_on(d.pop_error_scope());
         let allocation = pollster::block_on(d.pop_error_scope());
@@ -124,6 +221,7 @@ impl Context {
         b: &Bayer<'_>,
         cancelled: &(dyn Fn() -> bool + Sync),
         p: &Pipelines,
+        mut resident: Option<&mut Vec<wgpu::Buffer>>,
     ) -> Result<Vec<[u16; 4]>> {
         let d = &self.device;
         let limits = d.limits();
@@ -142,44 +240,70 @@ impl Context {
             contents: bytemuck::cast_slice(b.cube_root),
             usage: wgpu::BufferUsages::STORAGE,
         });
-        let mut result = vec![[0u16; 4]; b.image.len()];
-        for first in (0..b.height).step_by(stripe) {
+        let mut result = if resident.is_some() {
+            Vec::new()
+        } else {
+            vec![[0u16; 4]; b.image.len()]
+        };
+        // Submissions are ordered on the same queue. Each stage writes all
+        // the values consumed within the next stage's shrinking halo.
+        // Only the two CPU mappings need independent storage.
+        let alloc = |label, size, usage| {
+            d.create_buffer(&wgpu::BufferDescriptor {
+                label: Some(label),
+                size,
+                usage,
+                mapped_at_creation: false,
+            })
+        };
+        let scratch = alloc(
+            "AHD scratch",
+            (b.width * b.height.min(stripe + 10) * 64) as u64,
+            wgpu::BufferUsages::STORAGE,
+        );
+        let bytes = (b.width * b.height.min(stripe) * 8) as u64;
+        let reusable = resident.is_none().then(|| {
+            alloc(
+                "AHD output",
+                bytes,
+                wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
+            )
+        });
+        let mappings = if resident.is_some() {
+            0
+        } else {
+            b.height.div_ceil(stripe).min(2)
+        };
+        let readbacks: Vec<_> = (0..mappings)
+            .map(|_| {
+                alloc(
+                    "AHD readback",
+                    bytes,
+                    wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+                )
+            })
+            .collect();
+        let mut pending = None;
+        for (index, first) in (0..b.height).step_by(stripe).enumerate() {
             ensure!(!cancelled(), "已取消 GPU 去马赛克");
             let last = (first + stripe).min(b.height);
             let start = first.saturating_sub(5);
             let end = (last + 5).min(b.height);
             let input = &b.image[start * b.width..end * b.width];
             let count = (last - first) * b.width;
-            crate::raw_trace::add_h2d((input.len() * 2) as u64);
-            crate::raw_trace::add_d2h((count * 8) as u64);
+            crate::raw_trace::add_h2d(std::mem::size_of_val(input) as u64);
             let source = d.create_buffer_init(&wgpu::util::BufferInitDescriptor {
                 label: Some("AHD Bayer stripe"),
                 contents: bytemuck::cast_slice(input),
                 usage: wgpu::BufferUsages::STORAGE,
             });
-            let alloc = |label, size, usage| {
-                d.create_buffer(&wgpu::BufferDescriptor {
-                    label: Some(label),
-                    size,
-                    usage,
-                    mapped_at_creation: false,
-                })
-            };
-            let scratch = alloc(
-                "AHD scratch",
-                (input.len() * 64) as u64,
-                wgpu::BufferUsages::STORAGE,
-            );
-            let output = alloc(
-                "AHD output",
-                (count * 8) as u64,
-                wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
-            );
-            let readback = alloc(
-                "AHD readback",
-                (count * 8) as u64,
-                wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
-            );
+            let output = reusable.clone().unwrap_or_else(|| {
+                alloc(
+                    "resident AHD output",
+                    (count * 8) as u64,
+                    wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
+                )
+            });
             let mut params = vec![
                 b.width as u32,
                 b.height as u32,
@@ -217,25 +341,43 @@ impl Context {
                 let h = if i == 3 { last - first } else { end - start };
                 pass.dispatch_workgroups((b.width as u32).div_ceil(16), (h as u32).div_ceil(8), 1);
             }
-            encoder.copy_buffer_to_buffer(&output, 0, &readback, 0, (count * 8) as u64);
+            let len = (count * 8) as u64;
+            if let Some(buffers) = resident.as_deref_mut() {
+                // Keep the completed stripe; the scene consumes it on this queue.
+                let submission = self.queue.submit([encoder.finish()]);
+                buffers.push(output);
+                if last == b.height || index % 4 == 3 {
+                    d.poll(wgpu::PollType::Wait {
+                        submission_index: Some(submission),
+                        timeout: Some(Duration::from_secs(10)),
+                    })?;
+                }
+                continue;
+            }
+            let readback = &readbacks[index % readbacks.len()];
+            crate::raw_trace::add_d2h(len);
+            encoder.copy_buffer_to_buffer(&output, 0, readback, 0, len);
             let submission = self.queue.submit([encoder.finish()]);
             let (tx, rx) = std::sync::mpsc::sync_channel(1);
-            readback.slice(..).map_async(wgpu::MapMode::Read, move |r| {
-                let _ = tx.send(r);
-            });
-            d.poll(wgpu::PollType::Wait {
-                submission_index: Some(submission),
-                timeout: Some(Duration::from_secs(10)),
-            })?;
-            rx.recv_timeout(Duration::from_secs(1))??;
-            ensure!(!cancelled(), "已取消 GPU 去马赛克");
-            {
-                let mapped = readback.slice(..).get_mapped_range();
-                result[first * b.width..last * b.width]
-                    .copy_from_slice(bytemuck::cast_slice(&mapped));
+            readback
+                .slice(..len)
+                .map_async(wgpu::MapMode::Read, move |r| {
+                    let _ = tx.send(r);
+                });
+            // Submit N+1 before copying N. No partial image is ever committed.
+            if let Some(previous) = pending.replace(PendingStripe {
+                pixels: first * b.width..last * b.width,
+                buffer: readback.clone(),
+                submission,
+                ready: rx,
+            }) {
+                previous.collect(d, &mut result)?;
             }
-            readback.unmap();
         }
+        if let Some(last) = pending {
+            last.collect(d, &mut result)?;
+        }
+        ensure!(!cancelled(), "已取消 GPU 去马赛克");
         Ok(result)
     }
 }
@@ -248,7 +390,7 @@ pub fn try_demosaic(
     {
         return Ok(None);
     }
-    let Some(context) = ACTIVE.lock().unwrap().clone() else {
+    let Some(context) = editor_context() else {
         return Ok(None);
     };
     let start = std::time::Instant::now();

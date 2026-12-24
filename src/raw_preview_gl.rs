@@ -98,7 +98,8 @@ void main() {
     float saturation=max(out_s.r,max(out_s.g,out_s.b))-min(out_s.r,min(out_s.g,out_s.b));
     float vibrance_gain=max(0.0,1.0+chroma.y*(1.0-saturation));
     out_s=mix(vec3(y),out_s,vibrance_gain*max(0.0,1.0+chroma.z));
-    color = vec4(clamp(out_s,0.0,1.0),1);
+    float noise=(fract(52.9829189*fract(dot(floor(gl_FragCoord.xy),vec2(.06711056,.00583715))))-.5)/255.;
+    color = vec4(clamp(clamp(out_s,0.0,1.0)+noise,0.0,1.0),1);
 }"#
                     },
                 ),

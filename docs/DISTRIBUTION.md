@@ -6,6 +6,16 @@
 
 安装器由 Inno Setup 6 构建，使用当前用户目录，Bridge 与 Lightroom Classic 为可选组件。Adobe 注册脚本兼容 Windows 自带的 PowerShell 5.1。Bridge 会匹配已有 `Bridge 20xx` 用户目录；LR 使用标准的用户 Modules 目录。首次启动脚本授权由 Bridge 自己显示。
 
+## 客户端自动更新
+
+客户端通过系统 curl 读取 `https://github.com/zhuorantiancheng/FastCull/releases/latest/download/SHA256SUMS.txt`。只使用正式版三段数字版本，按数值比较，下载地址固定为同一仓库的 `releases/download/v版本/文件名`。附件和清单均通过 HTTPS 获取。SHA-256 用于检查下载内容与发布清单是否一致，发布者身份依赖 GitHub 仓库与发布权限管理。
+
+发布前检查标签为 `v主版本.次版本.修订号`，确认 Windows 和 Mac 附件出自同一版本。Windows 工作流的初始清单只含 Windows 和源码包。合并 Mac 附件后，重新生成统一的 `SHA256SUMS.txt` 并替换草稿里的旧清单，再发布为最新正式版。每行写 64 位十六进制 SHA-256、两个空格和文件名，每个平台只保留一个匹配项。
+
+- Windows 安装版匹配 `FastCull-Setup-版本-windows-x64.exe`，便携版匹配 `FastCull-Portable-版本-windows-x64.zip`。便携包根目录必须含 `FastCull.exe`、`fastcull_raw.dll`、`vcomp140.dll` 和 `THIRD-PARTY-NOTICES.txt`。
+- macOS 匹配 `FastCull-版本-macos-arm64.zip` 或 `FastCull-版本-macos-x86_64.zip`，保留与压缩包同名的顶层目录及其 `FastCull.app`。
+- 从 Windows 运行 `cargo test --locked --bin fastcull update::tests::github_release_download -- --ignored --nocapture` 可验证联网下载、哈希及临时目录解包。测试不启动下载的程序。
+
 ## 第一次上传 GitHub
 
 1. 解压 `FastCull-Source-版本.zip` 到新的空目录，作为仓库根目录。不要直接上传当前开发工作区，后者含本机日志、测试中间文件和旧分发包。

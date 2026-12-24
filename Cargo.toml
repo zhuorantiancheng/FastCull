@@ -1,6 +1,6 @@
 [package]
 name = "fastcull"
-version = "2.11.0"
+version = "2.12.0"
 edition = "2024"
 rust-version = "1.90"
 description = "Fast RAW/JPEG culler with Lightroom and Adobe Bridge integration"
@@ -16,10 +16,15 @@ fast_image_resize = "5"
 quick-xml = "0.38"
 flate2 = "1"
 tempfile = "3"
+semver = "1"
+sha2 = "0.10"
 log = "0.4"
+memchr = "2"
 png = "0.18"
 jxl-oxide = "0.12"
 raw-window-handle = "0.6"
+icu_collator = "2"
+icu_locale_core = "2"
 
 [target.'cfg(any(windows, target_os = "macos"))'.dependencies]
 rfd = { version = "0.15", default-features = false }
@@ -33,8 +38,11 @@ objc2 = "0.6"
 wgpu = { version = "27.0", default-features = false, features = ["std", "metal", "wgsl"] }
 
 [target.'cfg(windows)'.dependencies]
+zip = { version = "4", default-features = false, features = ["deflate"] }
 wgpu = { version = "27.0", default-features = false, features = ["std", "dx12", "wgsl"] }
-windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Security", "Win32_Storage_FileSystem", "Win32_System_Threading", "Win32_System_LibraryLoader", "Win32_UI_Input_KeyboardAndMouse", "Win32_UI_WindowsAndMessaging"] }
+windows = { version = "0.58", features = ["implement", "Win32_System_Com", "Win32_UI_Shell"] }
+windows-core = "0.58"
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Security", "Win32_Storage_FileSystem", "Win32_System_Threading", "Win32_System_LibraryLoader", "Win32_System_SystemInformation", "Win32_UI_Input_KeyboardAndMouse", "Win32_UI_WindowsAndMessaging"] }
 
 [profile.release]
 opt-level = 3

@@ -79,7 +79,7 @@ void main() {
         rect: egui::Rect,
         texture: egui::TextureId,
         uvs: [egui::Pos2; 4],
-        delta: f32,
+        display: crate::raw_preview::DisplayState,
     ) {
         let preview = self.clone();
         let bounds = [
@@ -110,7 +110,7 @@ void main() {
                         gl.uniform_1_i32(gl.get_uniform_location(program, "image").as_ref(), 0);
                         gl.uniform_1_f32(
                             gl.get_uniform_location(program, "gain").as_ref(),
-                            2f32.powf(delta),
+                            2f32.powf(display.settings.exposure),
                         );
                         gl.uniform_4_f32_slice(
                             gl.get_uniform_location(program, "bounds").as_ref(),

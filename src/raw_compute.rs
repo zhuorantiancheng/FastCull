@@ -21,6 +21,25 @@ struct Pipelines {
     y: wgpu::ComputePipeline,
 }
 static ACTIVE: Mutex<Option<Arc<Context>>> = Mutex::new(None);
+static DEVICE_READY: std::sync::Condvar = std::sync::Condvar::new();
+static EDITOR_STARTING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Set only by the standalone editor before it starts decoding in parallel
+/// with window creation. CLI probes and CPU fallbacks never wait by default.
+pub fn expect_editor_device() {
+    EDITOR_STARTING.store(true, std::sync::atomic::Ordering::Release);
+}
+fn editor_context() -> Option<Arc<Context>> {
+    let active = ACTIVE.lock().unwrap();
+    if active.is_some() || !EDITOR_STARTING.load(std::sync::atomic::Ordering::Acquire) {
+        return active.clone();
+    }
+    DEVICE_READY
+        .wait_timeout_while(active, Duration::from_secs(2), |ctx| ctx.is_none())
+        .unwrap()
+        .0
+        .clone()
+}
 /// GPU AHD pipeline warmup. `FASTCULL_RAW_PREWARM=0` used to be the only switch,
 /// which coupled "no session prewarm" with "no AHD shader warmup" and made the
 /// T06 comparison uninterpretable. `FASTCULL_RAW_AHD_WARMUP=1|0` now overrides
@@ -44,6 +63,17 @@ pub fn prewarm_demosaic() {
         log::debug!("RAW AHD prewarm unavailable: {error:#}");
     }
 }
+pub fn prewarm_scene() {
+    if std::env::var("FASTCULL_RAW_RESIDENT").is_ok_and(|v| v == "0")
+        || std::env::var("FASTCULL_RAW_COMPUTE").is_ok_and(|v| v == "cpu")
+    {
+        return;
+    }
+    let context = ACTIVE.lock().unwrap().clone();
+    if let Some(context) = context {
+        context.warm_scene();
+    }
+}
 pub fn display_hue_sat_enabled() -> bool {
     ACTIVE.lock().unwrap().is_some()
         && !std::env::var("FASTCULL_RAW_COMPUTE").is_ok_and(|v| v == "cpu")
@@ -51,6 +81,8 @@ pub fn display_hue_sat_enabled() -> bool {
 }
 pub fn install(device: wgpu::Device, queue: wgpu::Queue) {
     *ACTIVE.lock().unwrap() = Some(Arc::new(Context::new(device, queue)));
+    EDITOR_STARTING.store(false, std::sync::atomic::Ordering::Release);
+    DEVICE_READY.notify_all();
 }
 impl Context {
     pub fn new(device: wgpu::Device, queue: wgpu::Queue) -> Self {
@@ -319,6 +351,7 @@ impl Context {
 #[path = "raw_ahd.rs"]
 mod ahd;
 pub use ahd::{Bayer, try_demosaic};
+pub(crate) use ahd::{CameraStripes, camera_stripes};
 #[path = "raw_entropy_gpu.rs"]
 mod entropy;
 #[path = "raw_scene.rs"]

@@ -13,7 +13,9 @@ const MAX_METADATA: usize = 4 * 1024 * 1024;
 const MAX_JPEG: u64 = 128 * 1024 * 1024;
 mod jxl;
 pub(crate) use jxl::{
-    mask as jxl_mask, native_source as jxl_native_source, preview as jxl_preview,
+    Direct as JxlDirect, Source as JxlSource, mask as jxl_mask, native_source as jxl_native_source,
+    prepare as prepare_jxl, preview as jxl_preview,
+    release_frame_source as release_jxl_frame_source,
 };
 /// Release process-owned temporary DNG rasters after the decoder workers stop.
 pub fn clear_decode_cache() {
@@ -166,6 +168,18 @@ impl Reader {
 /// header's first-IFD pointer is changed before atomic replacement. Unsupported
 /// BigTIFF/64-bit layouts and malformed directories are rejected before copying.
 pub fn write_xmp(path: &Path, packet: &str) -> Result<()> {
+    write_xmp_inner(path, packet, None)
+}
+
+pub(crate) fn write_xmp_if_unchanged(
+    path: &Path,
+    expected: Option<&str>,
+    packet: &str,
+) -> Result<()> {
+    write_xmp_inner(path, packet, Some(expected))
+}
+
+fn write_xmp_inner(path: &Path, packet: &str, expected: Option<Option<&str>>) -> Result<()> {
     ensure!(
         !packet.is_empty() && packet.len() <= MAX_METADATA,
         "DNG XMP packet exceeds limit"
@@ -195,6 +209,12 @@ pub fn write_xmp(path: &Path, packet: &str) -> Result<()> {
     let before = r.file.metadata()?;
     ensure!(!before.permissions().readonly(), "DNG is read-only");
     let (mut entries, next) = r.ifd(r.first)?;
+    if let Some(expected) = expected {
+        ensure!(
+            read_xmp_entry(&mut r, &entries)?.as_deref() == expected,
+            "DNG XMP changed while saving"
+        );
+    }
     validate_write_ifds(&mut r, &entries, next)?;
     let existing = entries.iter().position(|entry| entry.tag == 700);
     ensure!(
@@ -288,11 +308,86 @@ pub fn write_xmp(path: &Path, packet: &str) -> Result<()> {
     // Windows' replacement operation needs the destination read handle closed,
     // even when DELETE sharing is allowed. The source was held against writes
     // throughout validation and copying; release it only for the atomic commit.
+    #[cfg(windows)]
+    let original_pointer = encode_long(r.first, r.little);
     drop(r);
+    #[cfg(windows)]
+    return commit_windows(path, temporary, &before, original_pointer);
+    #[cfg(not(windows))]
     temporary
         .persist(path)
+        .map(|_| ())
         .map_err(|error| error.error)
-        .context("atomically replace DNG metadata")?;
+        .context("atomically replace DNG metadata")
+}
+
+#[cfg(windows)]
+fn commit_windows(
+    path: &Path,
+    mut temporary: tempfile::NamedTempFile,
+    before: &std::fs::Metadata,
+    original_pointer: [u8; 4],
+) -> Result<()> {
+    // A thumbnailer can briefly hold the destination without DELETE sharing.
+    // Retry only the failed atomic rename. Never delete or truncate the source.
+    let mut delays = [12, 32, 64].into_iter();
+    loop {
+        let failure = match temporary.persist(path) {
+            Ok(_) => return Ok(()),
+            Err(failure) => failure,
+        };
+        let delay = delays
+            .next()
+            .filter(|_| matches!(failure.error.raw_os_error(), Some(5 | 32 | 33)));
+        let Some(delay) = delay else {
+            return Err(failure.error)
+                .context("无法原子保存 DNG，请检查写入权限或关闭占用此照片的程序");
+        };
+        temporary = failure.file;
+        std::thread::sleep(std::time::Duration::from_millis(delay));
+        verify_original(path, temporary.as_file_mut(), before, original_pointer)?;
+    }
+}
+
+#[cfg(windows)]
+fn verify_original(
+    path: &Path,
+    staged: &mut File,
+    before: &std::fs::Metadata,
+    original_pointer: [u8; 4],
+) -> Result<()> {
+    use std::os::windows::fs::OpenOptionsExt;
+    let link = std::fs::symlink_metadata(path)?;
+    ensure!(
+        link.is_file() && !link.file_type().is_symlink(),
+        "DNG 路径已改变"
+    );
+    let mut source = OpenOptions::new().read(true).share_mode(1 | 4).open(path)?;
+    let now = source.metadata()?;
+    ensure!(
+        !now.permissions().readonly()
+            && now.len() == before.len()
+            && now.modified()? == before.modified()?,
+        "DNG 已更改，已取消保存"
+    );
+
+    // The staged raster is an exact copy of the old file, except for the
+    // TIFF directory pointer. Check every byte even on filesystems with
+    // coarse timestamps. This runs only after a failed replacement.
+    staged.rewind()?;
+    let mut original = vec![0u8; 256 * 1024];
+    let mut copy = vec![0u8; original.len()];
+    let mut remaining = before.len();
+    while remaining > 0 {
+        let n = remaining.min(original.len() as u64) as usize;
+        source.read_exact(&mut original[..n])?;
+        staged.read_exact(&mut copy[..n])?;
+        if remaining == before.len() {
+            copy[4..8].copy_from_slice(&original_pointer);
+        }
+        ensure!(copy[..n] == original[..n], "DNG 内容已更改，已取消保存");
+        remaining -= n as u64;
+    }
     Ok(())
 }
 
@@ -411,12 +506,78 @@ fn validate_write_entries(r: &mut Reader, entries: &[Entry]) -> Result<Vec<u32>>
 }
 
 pub(crate) fn read(path: &Path) -> Result<ArwInfo> {
+    Ok(inspect(path)?.0)
+}
+
+/// NEF and CR2 share classic TIFF offsets. Only supplement LibRaw's result
+/// with optional small previews. Never change its geometry or Full source.
+pub(crate) fn camera_previews(path: &Path, info: &mut ArwInfo) -> Result<()> {
+    let mut r = Reader::open(path)?;
+    if path
+        .extension()
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("cr2"))
+    {
+        let (_, next) = r.ifd(r.first)?;
+        if next != 0 {
+            let (entries, _) = r.ifd(next)?;
+            let tag = |id| {
+                entries
+                    .iter()
+                    .find(|e| e.tag == id)
+                    .and_then(|e| r.number(e))
+            };
+            if let Some((offset, len)) = tag(513).zip(tag(514))
+                && offset >= 8
+                && len <= 256 * 1024
+                && let Ok((w, h)) = crate::jpeg::dimensions(&mut r.file, offset.into(), len.into())
+                && w.max(h) <= 512
+            {
+                info.thumbnail = JpegRef {
+                    offset: offset.into(),
+                    len: len.into(),
+                };
+            }
+        }
+    } else if path
+        .extension()
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("nef"))
+    {
+        let index = read(path)?;
+        info.bitmap_thumbnail = index.bitmap_thumbnail;
+        let p = index.preview;
+        if p.len <= 8 * 1024 * 1024
+            && let Some((width, height)) = info.raw_size
+            && let Ok((w, h)) = crate::jpeg::dimensions(&mut r.file, p.offset, p.len)
+            && (512..=2048).contains(&w.max(h))
+            && w < width
+            && h < height
+            && (u64::from(w) * u64::from(height)).abs_diff(u64::from(h) * u64::from(width)) * 200
+                <= u64::from(h) * u64::from(width)
+        {
+            info.preview = p;
+        }
+    }
+    Ok(())
+}
+
+/// Only a rendered JPEG matching the *uncropped* linear raster is conclusive
+/// without probing LibRaw. EXIF size or a thumbnail's own dimensions alone
+/// are not evidence of full resolution. Recheck the file at loupe time.
+pub(crate) fn full_preview(path: &Path) -> Option<(JpegRef, (u32, u32))> {
+    let (info, size) = inspect(path).ok()?;
+    Some((info.jpeg, size?))
+}
+
+fn inspect(path: &Path) -> Result<(ArwInfo, Option<(u32, u32)>)> {
     let mut r = Reader::open(path)?;
     let mut queue = vec![r.first];
     let mut seen = HashSet::new();
     let mut previews = Vec::new();
     let mut bitmap_thumbnail: Option<BitmapRef> = None;
     let mut jxl_preview = false;
+    let mut linear_size = None;
+    let mut raw_count = 0;
+    let mut has_mask = false;
     let mut capture = CaptureMetadata::default();
     let mut orientation = 1;
     let (mut raw_size, mut crop_size, mut exif_width, mut exif_height) = (None, None, None, None);
@@ -458,7 +619,7 @@ pub(crate) fn read(path: &Path) -> Result<ArwInfo> {
                 }
                 0xc620 if e.count == 2 => {
                     if let Ok(v) = r.numbers(e, 2) {
-                        crop = dimensions(Some(v[0].round() as u32), Some(v[1].round() as u32));
+                        crop = raw_dimensions(Some(v[0].round() as u32), Some(v[1].round() as u32));
                     }
                 }
                 0xa002 => exif_width = r.number(e),
@@ -490,8 +651,17 @@ pub(crate) fn read(path: &Path) -> Result<ArwInfo> {
                 _ => {}
             }
         }
+        if subfile & 4 != 0 {
+            has_mask = true;
+        }
+        if subfile == 0 && matches!(photometric, 32803 | 34892) {
+            raw_count += 1;
+            if compression == 52546 && photometric == 34892 && samples == 3 {
+                linear_size = dimensions(width, height).filter(|&size| crop == Some(size));
+            }
+        }
         if subfile == 0 {
-            raw_size = dimensions(width, height).or(raw_size);
+            raw_size = raw_dimensions(width, height).or(raw_size);
             crop_size = crop.or(crop_size);
         }
         // Only rendered, reduced-resolution RGB/YCbCr IFDs are previews.
@@ -538,17 +708,23 @@ pub(crate) fn read(path: &Path) -> Result<ArwInfo> {
                     && offset.checked_add(len).is_some_and(|end| end <= r.size)
                     && let Ok((w, h)) = crate::jpeg::dimensions(&mut r.file, offset, len)
                 {
-                    previews.push(((w, h), JpegRef { offset, len }));
+                    let rendered = compression == 7
+                        && matches!(photometric, 2 | 6)
+                        && samples == 3
+                        && rgb8
+                        && planar == 1
+                        && dimensions(width, height) == Some((w, h));
+                    previews.push(((w, h), JpegRef { offset, len }, rendered));
                 }
             }
         }
         queue.push(next);
     }
     ensure!((1..=8).contains(&orientation), "invalid DNG orientation");
-    previews.sort_by_key(|((w, h), _)| u64::from(*w) * u64::from(*h));
+    previews.sort_by_key(|((w, h), ..)| u64::from(*w) * u64::from(*h));
     // RGB-only DNGs still avoid native metadata parsing and can draw an instant
     // placeholder. Regular previews/full resolution keep the native fallback.
-    let native_size = dimensions(exif_width, exif_height)
+    let native_size = raw_dimensions(exif_width, exif_height)
         .or(crop_size)
         .or(raw_size);
     let largest_size = previews
@@ -571,23 +747,41 @@ pub(crate) fn read(path: &Path) -> Result<ArwInfo> {
         .unwrap_or_else(|| jpeg.clone());
     let preview = previews
         .iter()
-        .find(|((w, h), _)| (*w).max(*h) >= 200)
+        .find(|((w, h), ..)| (*w).max(*h) >= 200)
         .map(|p| p.1.clone())
         .unwrap_or_else(|| jpeg.clone());
     capture.captured_at = original_time.or(digitized_time).or(file_time);
-    Ok(ArwInfo {
-        jpeg,
-        preview,
-        thumbnail,
-        bitmap_thumbnail,
-        jxl_preview,
-        orientation,
-        summary: capture.summary(),
-        capture,
-        raw_size: (previews.is_empty() && !jxl_preview)
-            .then_some(native_size)
-            .flatten(),
-        image_size: native_size.or(Some(largest_size)),
+    let direct = linear_size.filter(|&size| {
+        raw_count == 1
+            && !has_mask
+            && native_size == Some(size)
+            && previews.last().is_some_and(|p| p.0 == size && p.2)
+    });
+    Ok((
+        ArwInfo {
+            jpeg,
+            preview,
+            thumbnail,
+            bitmap_thumbnail,
+            jxl_preview,
+            orientation,
+            summary: capture.summary(),
+            capture,
+            raw_size: (previews.is_empty() && !jxl_preview)
+                .then_some(native_size)
+                .flatten(),
+            image_size: native_size.or(Some(largest_size)),
+        },
+        direct,
+    ))
+}
+// A stitched DNG can be wider than a JPEG decoder or a single GPU texture.
+// Keep JPEG/thumbnail bounds separate and retain the native pixel budget.
+fn raw_dimensions(w: Option<u32>, h: Option<u32>) -> Option<(u32, u32)> {
+    w.zip(h).filter(|&(w, h)| {
+        (1..=65535).contains(&w)
+            && (1..=65535).contains(&h)
+            && u64::from(w) * u64::from(h) <= 160_000_000
     })
 }
 fn dimensions(w: Option<u32>, h: Option<u32>) -> Option<(u32, u32)> {
@@ -621,6 +815,10 @@ pub(crate) fn decode_thumbnail(path: &Path, bitmap: &BitmapRef) -> Result<crate:
 pub(crate) fn read_xmp(path: &Path) -> Result<Option<String>> {
     let mut r = Reader::open(path)?;
     let (entries, _) = r.ifd(r.first)?;
+    read_xmp_entry(&mut r, &entries)
+}
+
+fn read_xmp_entry(r: &mut Reader, entries: &[Entry]) -> Result<Option<String>> {
     let Some(e) = entries.iter().find(|e| e.tag == 0x02bc) else {
         return Ok(None);
     };
@@ -722,6 +920,127 @@ mod tests {
         b
     }
 
+    #[test]
+    fn camera_icons_are_bounded_and_never_replace_the_photo() {
+        let dir = tempfile::tempdir().unwrap();
+        let icon = include_bytes!("../tests/fixtures/tiny.jpg");
+        let large = include_bytes!("../tests/fixtures/preview-3x2.jpg");
+        let cr2 = dir.path().join("camera.CR2");
+        let jpg = dir.path().join("camera.jpg");
+        for little in [false, true] {
+            let mut t = vec![0; 128];
+            t[..2].copy_from_slice(if little { b"II" } else { b"MM" });
+            t[2..4].copy_from_slice(&short(42, little));
+            t[4..8].copy_from_slice(&long(8, little));
+            ifd(&mut t, 8, &[], little);
+            t[10..14].copy_from_slice(&long(32, little));
+            ifd(
+                &mut t,
+                32,
+                &[(513, 4, 1, 128), (514, 4, 1, icon.len() as u32)],
+                little,
+            );
+            t.extend_from_slice(icon);
+            fs::write(&cr2, &t).unwrap();
+            let mut info = ArwInfo::read(
+                Path::new(env!("CARGO_MANIFEST_DIR"))
+                    .join("tests/fixtures/preview-3x2.jpg")
+                    .as_path(),
+            )
+            .unwrap();
+            camera_previews(&cr2, &mut info).unwrap();
+            assert_eq!(info.thumbnail.offset, 128);
+            assert_eq!(info.image_size, Some((120, 80)));
+            for valid in [true, false] {
+                let len = if valid { t.len() } else { 128 };
+                let mut data = vec![255, 216, 255, 225];
+                data.extend(((len + 8) as u16).to_be_bytes());
+                data.extend(b"Exif\0\0");
+                data.extend(&t[..len]);
+                data.extend(&large[2..]);
+                fs::write(&jpg, data).unwrap();
+                let photo = ArwInfo::read(&jpg).unwrap();
+                assert_eq!(photo.has_fast_thumb(), valid);
+                if valid {
+                    let p = imaging::decode_level(&jpg, &photo, Level::FastThumb).unwrap();
+                    assert_eq!((p.width, p.height), (16, 12));
+                }
+                let p = imaging::decode_level(&jpg, &photo, Level::Full).unwrap();
+                assert_eq!((p.width, p.height), (120, 80));
+            }
+        }
+    }
+    #[test]
+    fn linear_jxl_loupe_requires_a_complete_matching_rendered_preview() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("linear.dng");
+        let jpeg = include_bytes!("../tests/fixtures/preview-3x2.jpg");
+        for little in [true, false] {
+            let mut b = fixture(little);
+            ifd(
+                &mut b,
+                8,
+                &[
+                    (254, 4, 1, 1),
+                    (256, 4, 1, 120),
+                    (257, 4, 1, 80),
+                    (258, 3, 3, 320),
+                    (259, 3, 1, 7),
+                    (262, 3, 1, 6),
+                    (277, 3, 1, 3),
+                    (273, 4, 1, 4096),
+                    (279, 4, 1, jpeg.len() as u32),
+                    (330, 4, 1, 1024),
+                ],
+                little,
+            );
+            for i in [320, 322, 324] {
+                b[i..i + 2].copy_from_slice(&short(8, little));
+            }
+            for (width, photo, eligible) in
+                [(120, 34892, true), (121, 34892, false), (120, 32803, false)]
+            {
+                ifd(
+                    &mut b,
+                    1024,
+                    &[
+                        (254, 4, 1, 0),
+                        (256, 4, 1, width),
+                        (257, 4, 1, 80),
+                        (259, 3, 1, 52546),
+                        (262, 3, 1, photo),
+                        (277, 3, 1, 3),
+                        (0xc620, 4, 2, 512),
+                    ],
+                    little,
+                );
+                b[512..516].copy_from_slice(&long(120, little));
+                b[516..520].copy_from_slice(&long(80, little));
+                fs::write(&path, &b).unwrap();
+                assert_eq!(full_preview(&path).is_some(), eligible);
+                if eligible {
+                    let info = read(&path).unwrap();
+                    let mut sizes = vec![];
+                    let decoded =
+                        imaging::decode_level_with_geometry(&path, &info, Level::Full, &mut |s| {
+                            sizes.push(s)
+                        })
+                        .unwrap();
+                    assert_eq!(sizes, [[120, 80]]);
+                    assert_eq!(
+                        decoded.rgba,
+                        imaging::decode_jpeg_bytes(jpeg, Level::Full).unwrap().rgba
+                    );
+                    // A mask requires the existing native path.
+                    ifd(&mut b, 2048, &[(254, 4, 1, 4)], little);
+                    let next = 1024 + 2 + 7 * 12;
+                    b[next..next + 4].copy_from_slice(&long(2048, little));
+                    fs::write(&path, &b).unwrap();
+                    assert!(full_preview(&path).is_none());
+                }
+            }
+        }
+    }
     #[test]
     fn seeks_far_subifds_and_selects_by_pixels_in_both_byte_orders() {
         let dir = tempfile::tempdir().unwrap();
@@ -902,6 +1221,55 @@ mod tests {
     }
 
     #[test]
+    fn rejection_updates_embedded_dng_metadata_and_preserves_sidecar_edits() {
+        use crate::xmp::{self, Updates};
+        let dir = tempfile::tempdir().unwrap();
+        for with_sidecar in [false, true] {
+            let path = dir.path().join(format!("reject-{with_sidecar}.DNG"));
+            fs::write(&path, writable_fixture(true, true)).unwrap();
+            let embedded = xmp::patch(
+                &xmp::template(),
+                &Updates {
+                    exposure: Some(500_000),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+            write_xmp(&path, &embedded).unwrap();
+            if with_sidecar {
+                xmp::write(
+                    &path,
+                    &Updates {
+                        exposure: Some(1_000_000),
+                        ..Default::default()
+                    },
+                )
+                .unwrap();
+            }
+            for (flag, expected) in [("reject", -1), ("", 3)] {
+                xmp::write(
+                    &path,
+                    &Updates {
+                        rating: (flag == "reject").then_some(3),
+                        flag: Some(flag.into()),
+                        ..Default::default()
+                    },
+                )
+                .unwrap();
+                let packet = read_xmp(&path).unwrap().unwrap();
+                assert!(packet.contains(&format!("xmp:Rating=\"{expected}\"")));
+                assert_eq!(xmp::parse_values(&packet).unwrap().exposure, Some(500_000));
+                assert_eq!(xmp::read(&path).unwrap().rating, Some(3));
+                assert_eq!(xmp::read(&path).unwrap().flag.as_deref(), Some(flag));
+                assert_eq!(path.with_extension("xmp").exists(), with_sidecar);
+                if with_sidecar {
+                    assert_eq!(xmp::read(&path).unwrap().exposure, Some(1_000_000));
+                }
+            }
+        }
+    }
+
+    #[test]
     fn atomically_embeds_xmp_without_rewriting_pixels_unknown_tags_or_other_ifds() {
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("原生元数据.DNG");
@@ -998,6 +1366,50 @@ mod tests {
         }
     }
 
+    #[cfg(windows)]
+    #[test]
+    fn transient_dng_lock_retries_without_overwriting_a_changed_photo() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("busy 一.dng");
+        let original = writable_fixture(true, true);
+        fs::write(&path, &original).unwrap();
+        let held = OpenOptions::new()
+            .read(true)
+            .share_mode(1)
+            .open(&path)
+            .unwrap();
+        let unlock = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(18));
+            drop(held);
+        });
+        let packet = crate::xmp::template();
+        write_xmp(&path, &packet).unwrap();
+        unlock.join().unwrap();
+        assert_eq!(read_xmp(&path).unwrap().as_deref(), Some(packet.as_str()));
+        assert_eq!(fs::read_dir(directory.path()).unwrap().count(), 1);
+
+        // Simulate an external rewrite with identical file length and mtime.
+        let mut staged = tempfile::NamedTempFile::new_in(directory.path()).unwrap();
+        staged.write_all(&original).unwrap();
+        staged.seek(SeekFrom::Start(4)).unwrap();
+        staged.write_all(&[47, 0, 0, 0]).unwrap();
+        let pointer = original[4..8].try_into().unwrap();
+        fs::write(&path, &original).unwrap();
+        let before = fs::metadata(&path).unwrap();
+        verify_original(&path, staged.as_file_mut(), &before, pointer).unwrap();
+        let mut changed = original.clone();
+        *changed.last_mut().unwrap() ^= 1;
+        fs::write(&path, &changed).unwrap();
+        OpenOptions::new()
+            .write(true)
+            .open(&path)
+            .unwrap()
+            .set_modified(before.modified().unwrap())
+            .unwrap();
+        assert!(verify_original(&path, staged.as_file_mut(), &before, pointer).is_err());
+        assert_eq!(fs::read(&path).unwrap(), changed);
+    }
     #[cfg(windows)]
     #[test]
     fn a_blocked_atomic_commit_leaves_source_and_directory_unchanged() {

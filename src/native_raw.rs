@@ -146,6 +146,15 @@ mod desktop {
     type PathChar = std::ffi::c_char;
     type Probe = unsafe extern "C" fn(*const PathChar, *mut Info, *mut u8) -> i32;
     type Decode = unsafe extern "C" fn(*const PathChar, i32, *mut Frame, *mut u8) -> i32;
+    type DecodeCompute = unsafe extern "C" fn(
+        *const PathChar,
+        *mut Frame,
+        *mut u8,
+        Option<BayerCompute>,
+        Option<EntropyCompute>,
+        *mut c_void,
+        Option<extern "C" fn()>,
+    ) -> i32;
     type Release = unsafe extern "C" fn(*mut c_void);
     type ScaledJpeg = unsafe extern "C" fn(*const u8, u32, u32, u32, *mut Frame) -> i32;
     #[repr(C)]
@@ -236,6 +245,11 @@ mod desktop {
         height: u32,
         channels: u32,
     }
+    #[repr(C)]
+    struct BayerStream {
+        base: EntropyParams,
+        layout: crate::raw_entropy::packed::Layout,
+    }
     /// What the native bridge actually selected for this unpack, plus the
     /// storage/active geometry it saw. Auditable dispatch evidence (Z03).
     #[repr(C)]
@@ -276,6 +290,10 @@ mod desktop {
                 0 => "none",
                 1 => "sony-ljpeg-tiles",
                 2 => "linear-dng-tiles",
+                3 => "nikon-14-lossless",
+                4 => "canon-cr2-slices",
+                5 => "bayer-dng-tiles",
+                6 => "jxl-linear-dng",
                 _ => "unknown",
             }
         }
@@ -321,6 +339,23 @@ mod desktop {
         Option<EntropyCompute>,
         *mut c_void,
     ) -> i32;
+    #[repr(C)]
+    struct JxlSource {
+        header: *const u8,
+        length: usize,
+        decode: EntropyCompute,
+        context: *mut c_void,
+    }
+    type DevelopJxl = unsafe extern "C" fn(
+        *const PathChar,
+        *const DevelopParams,
+        *mut Frame,
+        *mut LinearInfo,
+        *mut u8,
+        Option<BayerCompute>,
+        *mut c_void,
+        *const JxlSource,
+    ) -> i32;
     type CancelDevelop = unsafe extern "C" fn();
     type WriteJpeg = unsafe extern "C" fn(*const PathChar, *const u8, u32, u32, *mut u8) -> i32;
     struct OwnedFrame {
@@ -337,12 +372,15 @@ mod desktop {
     struct Library {
         probe: Probe,
         decode: Decode,
+        decode_compute: Option<DecodeCompute>,
         release: Release,
         scaled_jpeg: Option<(ScaledJpeg, Release)>,
         develop: Option<Develop>,
         develop_linear: Option<DevelopLinear>,
         develop_linear_gpu: Option<DevelopLinearGpu>,
         develop_linear_compute: Option<DevelopLinearCompute>,
+        develop_resident: Option<DevelopLinearCompute>,
+        develop_jxl: Option<DevelopJxl>,
         last_unpack_dispatch: Option<LastUnpackDispatch>,
         sensor_capture: Option<SensorCapture>,
         cancel_develop: Option<CancelDevelop>,
@@ -366,6 +404,7 @@ mod desktop {
                 if module.is_null(){return Err(format!("无法加载 fastcull_raw.dll：{}",std::io::Error::last_os_error()));}
                 let probe=GetProcAddress(module,c"fc_raw_info".as_ptr().cast()).ok_or("原生 RAW 元数据接口缺失")?;
                 let decode=GetProcAddress(module,c"fc_raw_decode".as_ptr().cast()).ok_or("原生 RAW 解码接口缺失")?;
+                let decode_compute=GetProcAddress(module,c"fc_raw_loupe_v1".as_ptr().cast()).map(|p|std::mem::transmute::<unsafe extern "system" fn()->isize,DecodeCompute>(p));
                 let release=GetProcAddress(module,c"fc_raw_release".as_ptr().cast()).ok_or("原生 RAW 释放接口缺失")?;
                 let scaled_jpeg = GetProcAddress(module,c"fc_jpeg_scaled".as_ptr().cast())
                     .zip(GetProcAddress(module,c"fc_jpeg_release".as_ptr().cast()))
@@ -374,12 +413,14 @@ mod desktop {
                 let develop_linear=GetProcAddress(module,c"fc_raw_develop_linear".as_ptr().cast()).map(|p|std::mem::transmute::<unsafe extern "system" fn()->isize,DevelopLinear>(p));
                 let develop_linear_gpu=GetProcAddress(module,c"fc_raw_develop_linear_gpu".as_ptr().cast()).map(|p|std::mem::transmute::<unsafe extern "system" fn()->isize,DevelopLinearGpu>(p));
                 let develop_linear_compute=GetProcAddress(module,c"fc_raw_develop_linear_compute".as_ptr().cast()).map(|p|std::mem::transmute::<unsafe extern "system" fn()->isize,DevelopLinearCompute>(p));
+                let develop_resident=GetProcAddress(module,c"fc_raw_develop_resident_v1".as_ptr().cast()).map(|p|std::mem::transmute::<unsafe extern "system" fn()->isize,DevelopLinearCompute>(p));
+                let develop_jxl=GetProcAddress(module,c"fc_raw_develop_jxl_v1".as_ptr().cast()).map(|p|std::mem::transmute::<unsafe extern "system" fn()->isize,DevelopJxl>(p));
                 let last_unpack_dispatch=GetProcAddress(module,c"fc_raw_last_unpack_dispatch".as_ptr().cast()).map(|p|std::mem::transmute::<unsafe extern "system" fn()->isize,LastUnpackDispatch>(p));
                 let sensor_capture=GetProcAddress(module,c"fc_raw_sensor_checkpoint_v1".as_ptr().cast()).map(|p|std::mem::transmute::<unsafe extern "system" fn()->isize,SensorCapture>(p));
                 let cancel_develop=GetProcAddress(module,c"fc_raw_develop_cancel".as_ptr().cast()).map(|p|std::mem::transmute::<unsafe extern "system" fn()->isize,CancelDevelop>(p));
                 let write_jpeg=GetProcAddress(module,c"fc_jpeg_write".as_ptr().cast()).map(|p|std::mem::transmute::<unsafe extern "system" fn()->isize,WriteJpeg>(p));
                 let release_idle=GetProcAddress(module,c"fc_raw_develop_idle".as_ptr().cast()).map(|p|std::mem::transmute::<unsafe extern "system" fn()->isize,CancelDevelop>(p));
-                Ok(Library {probe:std::mem::transmute::<unsafe extern "system" fn()->isize,Probe>(probe),decode:std::mem::transmute::<unsafe extern "system" fn()->isize,Decode>(decode),release:std::mem::transmute::<unsafe extern "system" fn()->isize,Release>(release),scaled_jpeg,develop,develop_linear,develop_linear_gpu,develop_linear_compute,last_unpack_dispatch,sensor_capture,cancel_develop,release_idle,write_jpeg})
+                Ok(Library {probe:std::mem::transmute::<unsafe extern "system" fn()->isize,Probe>(probe),decode:std::mem::transmute::<unsafe extern "system" fn()->isize,Decode>(decode),decode_compute,release:std::mem::transmute::<unsafe extern "system" fn()->isize,Release>(release),scaled_jpeg,develop,develop_linear,develop_linear_gpu,develop_linear_compute,develop_resident,develop_jxl,last_unpack_dispatch,sensor_capture,cancel_develop,release_idle,write_jpeg})
             }
         }).as_ref().map_err(|e|anyhow::anyhow!(e.clone()))
     }
@@ -419,6 +460,10 @@ mod desktop {
                     Ok(Library {
                         probe,
                         decode,
+                        decode_compute: module
+                            .get::<DecodeCompute>(b"fc_raw_loupe_v1\0")
+                            .ok()
+                            .map(|p| *p),
                         release,
                         scaled_jpeg,
                         develop: module.get::<Develop>(b"fc_raw_develop\0").ok().map(|p| *p),
@@ -432,6 +477,14 @@ mod desktop {
                             .map(|p| *p),
                         develop_linear_compute: module
                             .get::<DevelopLinearCompute>(b"fc_raw_develop_linear_compute\0")
+                            .ok()
+                            .map(|p| *p),
+                        develop_resident: module
+                            .get::<DevelopLinearCompute>(b"fc_raw_develop_resident_v1\0")
+                            .ok()
+                            .map(|p| *p),
+                        develop_jxl: module
+                            .get::<DevelopJxl>(b"fc_raw_develop_jxl_v1\0")
                             .ok()
                             .map(|p| *p),
                         last_unpack_dispatch: module
@@ -583,6 +636,8 @@ mod desktop {
         })
     }
     struct LinearContext<'a> {
+        jxl: Option<&'a crate::dng::JxlDirect>,
+        camera: std::sync::Mutex<Option<crate::raw_compute::CameraStripes>>,
         cancelled: &'a (dyn Fn() -> bool + Sync),
         path: &'a Path,
         adoption: std::sync::Mutex<EntropyAdoption>,
@@ -635,6 +690,69 @@ mod desktop {
                 .checked_mul(u64::from(p.height))
                 .and_then(|n| n.checked_mul(u64::from(p.channels)))
                 .ok_or_else(|| anyhow::anyhow!("entropy size overflow"))?;
+            if let Some(jxl) = context.jxl {
+                ensure!(
+                    p.abi == 4
+                        && p.kind == 6
+                        && p.channels == 4
+                        && (1..=160_000_000).contains(&count),
+                    "invalid JPEG XL unpack request"
+                );
+                // The dedicated ABI lends the entire zero-initialized camera
+                // plane until the callback finishes. A failed attempt is
+                // discarded by the bridge before any conventional retry.
+                let plane = unsafe {
+                    std::slice::from_raw_parts_mut(
+                        destination.cast::<[u16; 4]>(),
+                        count as usize / 4,
+                    )
+                };
+                let tiles = jxl.unpack((p.width, p.height), plane, context.cancelled)?;
+                *context.adoption.lock().unwrap_or_else(|e| e.into_inner()) = EntropyAdoption {
+                    called: true,
+                    backend: "direct-jxl".into(),
+                    reason: "none".into(),
+                    tiles,
+                    samples: plane.len() * 3,
+                    ms: started.elapsed().as_secs_f64() * 1000.,
+                    ..Default::default()
+                };
+                return Ok(true);
+            }
+            if p.abi == 3 && (3..=5).contains(&p.kind) {
+                ensure!(
+                    p.channels == 1 && (1..=160_000_000).contains(&count),
+                    "invalid Bayer request"
+                );
+                ensure!(!(context.cancelled)(), "cancelled Bayer request");
+                // Only v3 carries this suffix. The bridge owns and discards
+                // the full-size scratch plane on error, panic or cancellation.
+                let layout = unsafe { (*params.cast::<BayerStream>()).layout };
+                let target = unsafe { std::slice::from_raw_parts_mut(destination, count as usize) };
+                let tiles = crate::raw_entropy::packed::unpack(
+                    context.path,
+                    p.kind,
+                    layout,
+                    p.width as usize,
+                    target,
+                    context.cancelled,
+                )?;
+                *context.adoption.lock().unwrap_or_else(|e| e.into_inner()) = EntropyAdoption {
+                    called: true,
+                    backend: if p.kind == 5 {
+                        "parallel-cpu"
+                    } else {
+                        "stream-cpu"
+                    }
+                    .into(),
+                    reason: "none".into(),
+                    tiles,
+                    samples: target.len(),
+                    ms: started.elapsed().as_secs_f64() * 1000.,
+                    ..Default::default()
+                };
+                return Ok(true);
+            }
             let kind = match p.kind {
                 1 => crate::raw_entropy::Kind::Sony,
                 2 => crate::raw_entropy::Kind::LinearDng,
@@ -735,13 +853,122 @@ mod desktop {
             }
         }
     }
+    unsafe extern "C" fn bayer(
+        pointer: *mut c_void,
+        image: *mut u16,
+        params: *const BayerParams,
+    ) -> i32 {
+        let context = unsafe { &*(pointer as *const LinearContext<'_>) };
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| -> Result<i32> {
+            ensure!(
+                !params.is_null() && !image.is_null(),
+                "missing GPU Bayer data"
+            );
+            let p = unsafe { &*params };
+            let count = u64::from(p.width) * u64::from(p.height);
+            ensure!(
+                matches!(p.abi, 1 | 2)
+                    && count > 0
+                    && count <= 160_000_000
+                    && ((p.filters != 0 && !p.cube_root.is_null())
+                        || (p.abi == 2 && p.filters == 0)),
+                "invalid Bayer ABI"
+            );
+            let source =
+                unsafe { std::slice::from_raw_parts_mut(image.cast::<[u16; 4]>(), count as usize) };
+            let table = if p.filters == 0 {
+                &[][..]
+            } else {
+                unsafe { std::slice::from_raw_parts(p.cube_root, 65536) }
+            };
+            let data = crate::raw_compute::Bayer {
+                image: source,
+                width: p.width as usize,
+                height: p.height as usize,
+                filters: p.filters,
+                xyz: p.xyz,
+                cube_root: table,
+            };
+            if p.abi == 2 {
+                if let Some(camera) = crate::raw_compute::camera_stripes(&data, context.cancelled)?
+                {
+                    ensure!(!(context.cancelled)(), "cancelled camera handoff");
+                    *context.camera.lock().unwrap() = Some(camera);
+                    return Ok(2);
+                }
+                if p.filters == 0 {
+                    return Ok(0);
+                }
+            }
+            if let Some(output) = crate::raw_compute::try_demosaic(data, context.cancelled)? {
+                ensure!(!(context.cancelled)(), "cancelled GPU Bayer commit");
+                source.copy_from_slice(&output);
+                return Ok(1);
+            }
+            Ok(0)
+        }));
+        if (context.cancelled)() {
+            return -1;
+        }
+        match result {
+            Ok(Ok(done)) => done,
+            Ok(Err(e)) => {
+                log::warn!("GPU Bayer callback: {e:#}");
+                0
+            }
+            Err(_) => {
+                log::warn!("GPU Bayer callback panicked; using CPU");
+                0
+            }
+        }
+    }
     pub fn develop_linear(
         path: &Path,
         settings: &DevelopSettings,
         cancelled: &(dyn Fn() -> bool + Sync),
-    ) -> Result<LinearDeveloped> {
-        let source = crate::dng::jxl_native_source(path, cancelled)?;
-        let path = source.as_ref().map_or(path, |f| f.as_ref().as_ref());
+        culling: bool,
+    ) -> Result<(LinearDeveloped, Option<crate::raw_compute::CameraStripes>)> {
+        use crate::dng::JxlSource;
+        let lib = library()?;
+        let resident = culling
+            && settings.max_edge == 0
+            && lib.develop_resident.is_some()
+            && !std::env::var("FASTCULL_CULL_GPU").is_ok_and(|v| v == "0");
+        let direct = resident
+            && crate::formats::is_dng(path)
+            && lib.develop_jxl.is_some()
+            && crate::raw_compute::entropy_enabled()
+            && std::env::var_os("FASTCULL_JXL_FILE").is_none();
+        let started = std::time::Instant::now();
+        let source = crate::dng::prepare_jxl(path, None, direct, cancelled)?;
+        if let Some(s) = &source {
+            log::info!(
+                "RAW JPEG XL source={} prepare_ms={:.3}",
+                if matches!(s, JxlSource::Direct(_)) {
+                    "memory"
+                } else {
+                    "file"
+                },
+                started.elapsed().as_secs_f64() * 1000.
+            );
+        }
+        match source {
+            Some(JxlSource::Direct(jxl)) => {
+                develop_prepared(path, settings, cancelled, resident, Some(&jxl))
+            }
+            Some(JxlSource::File(file)) => {
+                develop_prepared(&file, settings, cancelled, resident, None)
+            }
+            None => develop_prepared(path, settings, cancelled, resident, None),
+        }
+    }
+    fn develop_prepared(
+        path: &Path,
+        settings: &DevelopSettings,
+        cancelled: &(dyn Fn() -> bool + Sync),
+        use_resident: bool,
+        jxl: Option<&crate::dng::JxlDirect>,
+    ) -> Result<(LinearDeveloped, Option<crate::raw_compute::CameraStripes>)> {
         let lib = library()?;
         let develop = lib
             .develop_linear
@@ -749,59 +976,6 @@ mod desktop {
         unsafe extern "C" fn check(pointer: *mut c_void) -> i32 {
             let context = unsafe { &*(pointer as *const LinearContext<'_>) };
             i32::from((context.cancelled)())
-        }
-        unsafe extern "C" fn bayer(
-            pointer: *mut c_void,
-            image: *mut u16,
-            params: *const BayerParams,
-        ) -> i32 {
-            let context = unsafe { &*(pointer as *const LinearContext<'_>) };
-            let result =
-                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| -> Result<bool> {
-                    ensure!(
-                        !params.is_null() && !image.is_null(),
-                        "missing GPU Bayer data"
-                    );
-                    let p = unsafe { &*params };
-                    let count = u64::from(p.width) * u64::from(p.height);
-                    ensure!(
-                        p.abi == 1 && count > 0 && count <= 160_000_000 && !p.cube_root.is_null(),
-                        "invalid Bayer ABI"
-                    );
-                    let source = unsafe {
-                        std::slice::from_raw_parts_mut(image.cast::<[u16; 4]>(), count as usize)
-                    };
-                    let table = unsafe { std::slice::from_raw_parts(p.cube_root, 65536) };
-                    let data = crate::raw_compute::Bayer {
-                        image: source,
-                        width: p.width as usize,
-                        height: p.height as usize,
-                        filters: p.filters,
-                        xyz: p.xyz,
-                        cube_root: table,
-                    };
-                    if let Some(output) = crate::raw_compute::try_demosaic(data, context.cancelled)?
-                    {
-                        ensure!(!(context.cancelled)(), "cancelled GPU Bayer commit");
-                        source.copy_from_slice(&output);
-                        return Ok(true);
-                    }
-                    Ok(false)
-                }));
-            if (context.cancelled)() {
-                return -1;
-            }
-            match result {
-                Ok(Ok(done)) => i32::from(done),
-                Ok(Err(e)) => {
-                    log::warn!("GPU Bayer callback: {e:#}");
-                    0
-                }
-                Err(_) => {
-                    log::warn!("GPU Bayer callback panicked; using CPU");
-                    0
-                }
-            }
         }
         /// Emit one auditable record of what the real edit path used.
         fn report_unpack_dispatch(
@@ -898,6 +1072,8 @@ mod desktop {
             );
         }
         let mut context = LinearContext {
+            jxl,
+            camera: Default::default(),
             cancelled,
             path,
             adoption: std::sync::Mutex::new(EntropyAdoption::default()),
@@ -923,13 +1099,17 @@ mod desktop {
                 .extension()
                 .is_some_and(|e| e.eq_ignore_ascii_case("arw") || e.eq_ignore_ascii_case("nef"));
         let path = native_path(path)?;
-        let compute = lib
-            .develop_linear_compute
-            .filter(|_| crate::raw_compute::entropy_enabled());
+        let resident = lib.develop_resident.filter(|_| use_resident);
+        let entropy = crate::raw_compute::entropy_enabled();
+        let compute = resident.or(lib.develop_linear_compute.filter(|_| entropy));
         let gpu_entry = lib
             .develop_linear_gpu
             .filter(|_| settings.max_edge == 0 && compute.is_none());
-        let entry = if compute.is_some() {
+        let entry = if jxl.is_some() {
+            "develop_jxl_v1"
+        } else if resident.is_some() {
+            "develop_resident_v1"
+        } else if compute.is_some() {
             "develop_linear_compute"
         } else if gpu_entry.is_some() {
             "develop_linear_gpu"
@@ -939,7 +1119,27 @@ mod desktop {
         let status = std::thread::scope(|scope| {
             let prewarm = warm.then(|| scope.spawn(crate::raw_compute::prewarm_demosaic));
             let status = unsafe {
-                if let Some(compute) = compute {
+                if let Some(jxl) = jxl {
+                    let ctx = (&mut context as *mut LinearContext<'_>).cast();
+                    let source = JxlSource {
+                        header: jxl.header.as_ptr(),
+                        length: jxl.header.len(),
+                        decode: entropy_callback,
+                        context: ctx,
+                    };
+                    // Synchronous. The bridge must release the borrowed
+                    // datastream before returning, including on cancellation.
+                    lib.develop_jxl.unwrap()(
+                        path.as_ptr(),
+                        &params,
+                        &mut frame,
+                        &mut info,
+                        error.as_mut_ptr(),
+                        Some(bayer),
+                        ctx,
+                        &source,
+                    )
+                } else if let Some(compute) = compute {
                     let ctx = (&mut context as *mut LinearContext<'_>).cast();
                     compute(
                         path.as_ptr(),
@@ -949,7 +1149,7 @@ mod desktop {
                         error.as_mut_ptr(),
                         Some(bayer),
                         ctx,
-                        Some(entropy_callback),
+                        entropy.then_some(entropy_callback),
                         ctx,
                     )
                 } else if let Some(gpu) = gpu_entry {
@@ -978,27 +1178,61 @@ mod desktop {
             status
         });
         report_unpack_dispatch(lib, &context, entry, status == 0);
+        const JXL_RETRY_FILE: i32 = -2;
+        if let Some(jxl) = jxl
+            && status == JXL_RETRY_FILE
+            && !cancelled()
+        {
+            jxl.check(context.path)?;
+            log::warn!(
+                "JPEG XL unpack declined, retrying converted DNG: {}",
+                text(&error)
+            );
+            let file = crate::dng::jxl_native_source(context.path, cancelled)?
+                .ok_or_else(|| anyhow::anyhow!("JPEG XL source no longer available"))?;
+            return develop_prepared(&file, settings, cancelled, use_resident, None);
+        }
         ensure!(status == 0, "高精度 RAW 显影：{}", text(&error));
         let owner = OwnedFrame {
             frame,
             release: lib.release,
         };
+        if let Some(jxl) = jxl {
+            jxl.check(context.path)?;
+        }
         let frame = &owner.frame;
         ensure!(
-            info.abi == 1
-                && frame.kind == 2
-                && frame.bits == 16
-                && frame.channels == 3
-                && !frame.data.is_null(),
+            info.abi == 1 && frame.bits == 16 && frame.channels == 3,
             "无效高精度 RAW 显影帧"
         );
         let count = u64::from(frame.width) * u64::from(frame.height);
         ensure!(
-            count > 0 && count <= 160_000_000 && frame.len == count * 6,
+            count > 0 && count <= 160_000_000,
             "高精度 RAW 显影尺寸超出限制"
         );
-        let source = unsafe { std::slice::from_raw_parts(frame.data, frame.len as usize) };
-        let rgb = decode_linear_bytes(source, count as usize, info.linear_scale, cancelled)?;
+        let mut camera = context.camera.into_inner().unwrap();
+        let rgb = if let Some(stripes) = camera.as_mut() {
+            ensure!(
+                resident.is_some()
+                    && frame.kind == 3
+                    && frame.len == 0
+                    && frame.data.is_null()
+                    && stripes.size == [frame.width as usize, frame.height as usize]
+                    && info.linear_scale.is_finite()
+                    && info.linear_scale > 0.
+                    && info.linear_scale <= 65536.,
+                "无效 GPU 相机图像"
+            );
+            stripes.factor = (info.linear_scale / 65535.) as f32;
+            Vec::new()
+        } else {
+            ensure!(
+                frame.kind == 2 && !frame.data.is_null() && frame.len == count * 6,
+                "无效高精度 RAW 显影缓冲"
+            );
+            let source = unsafe { std::slice::from_raw_parts(frame.data, frame.len as usize) };
+            decode_linear_bytes(source, count as usize, info.linear_scale, cancelled)?
+        };
         let has_wb = info.temperature.is_finite()
             && info.temperature >= 2000.
             && info.temperature <= 50000.
@@ -1010,24 +1244,27 @@ mod desktop {
                 && info.baseline_exposure.is_finite(),
             "无效高精度 RAW 色彩元数据"
         );
-        Ok(LinearDeveloped {
-            width: frame.width as usize,
-            height: frame.height as usize,
-            rgb,
-            orientation: info.orientation as u16,
-            temperature: has_wb.then_some(info.temperature),
-            tint: has_wb.then_some(info.tint),
-            camera_multipliers: info.camera_mul,
-            applied_mul: info.applied_mul,
-            camera_matrix: info.camera_xyz,
-            camera_to_srgb: info.camera_to_srgb,
-            baseline_exposure: info.baseline_exposure,
-            make: text(&info.make),
-            model: text(&info.model),
-            open_ms: info.open_ms,
-            unpack_ms: info.unpack_ms,
-            process_ms: info.process_ms,
-        })
+        Ok((
+            LinearDeveloped {
+                width: frame.width as usize,
+                height: frame.height as usize,
+                rgb,
+                orientation: info.orientation as u16,
+                temperature: has_wb.then_some(info.temperature),
+                tint: has_wb.then_some(info.tint),
+                camera_multipliers: info.camera_mul,
+                applied_mul: info.applied_mul,
+                camera_matrix: info.camera_xyz,
+                camera_to_srgb: info.camera_to_srgb,
+                baseline_exposure: info.baseline_exposure,
+                make: text(&info.make),
+                model: text(&info.model),
+                open_ms: info.open_ms,
+                unpack_ms: info.unpack_ms,
+                process_ms: info.process_ms,
+            },
+            camera,
+        ))
     }
     pub fn sensor_checkpoint(
         path: &Path,
@@ -1211,11 +1448,10 @@ mod desktop {
         {
             return None;
         }
-        Some(Pixels {
-            width: f.width as usize,
-            height: f.height as usize,
-            rgba: unsafe { std::slice::from_raw_parts(f.data, f.len as usize) }.to_vec(),
-        })
+        // The codec owns the intermediate until `owned` drops. Resize
+        // directly from it, producing only the requested Rust-owned pixels.
+        let rgba = unsafe { std::slice::from_raw_parts(f.data, f.len as usize) };
+        crate::imaging::resize_rgba(rgba, f.width, f.height, width, height, false).ok()
     }
     fn optional(bytes: &[u8]) -> Option<String> {
         let s = text(bytes);
@@ -1280,6 +1516,48 @@ mod desktop {
             image_size: Some((info.width, info.height)),
         })
     }
+    fn bitmap_rgba(bytes: &[u8], channels: usize, width: usize) -> Result<Vec<u8>> {
+        ensure!(
+            (1..=4).contains(&channels)
+                && width > 0
+                && !bytes.is_empty()
+                && bytes.len().is_multiple_of(channels)
+                && (bytes.len() / channels).is_multiple_of(width)
+                && bytes.len() / channels <= 160_000_000,
+            "invalid bitmap geometry"
+        );
+        let mut rgba = vec![0; bytes.len() / channels * 4];
+        crate::raw_parallel::rows(&mut rgba, width * 4, |y, row| {
+            let start = y * width * channels;
+            let src = &bytes[start..start + width * channels];
+            for (dst, p) in row.chunks_exact_mut(4).zip(src.chunks_exact(channels)) {
+                let [r, g, b] = if channels < 3 {
+                    [p[0]; 3]
+                } else {
+                    [p[0], p[1], p[2]]
+                };
+                dst.copy_from_slice(&[r, g, b, 255]);
+            }
+            Ok(())
+        })?;
+        Ok(rgba)
+    }
+
+    extern "C" fn warm_loupe() {
+        // No native pointers escape the callback. If spawning fails, the
+        // normal AHD call initializes its pipeline synchronously.
+        static STARTED: OnceLock<()> = OnceLock::new();
+        let _ = std::panic::catch_unwind(|| {
+            if crate::raw_compute::demosaic_warmup_enabled() {
+                STARTED.get_or_init(|| {
+                    let _ = std::thread::Builder::new()
+                        .name("loupe-ahd".into())
+                        .spawn(crate::raw_compute::prewarm_demosaic);
+                });
+            }
+        });
+    }
+
     fn frame(path: &Path, full: bool) -> Result<OwnedFrame> {
         let source = crate::dng::jxl_native_source(path, &|| false)?;
         let path = source.as_ref().map_or(path, |f| f.as_ref().as_ref());
@@ -1287,14 +1565,43 @@ mod desktop {
         let mut frame = Frame::default();
         let mut error = [0u8; 256];
         let wide = native_path(path)?;
-        let code = unsafe {
-            (lib.decode)(
-                wide.as_ptr(),
-                i32::from(full),
-                &mut frame,
-                error.as_mut_ptr(),
-            )
+        // Only an undersized or missing preview reaches the sensor callbacks.
+        // The native decoder invokes them synchronously on this worker, with
+        // the same versioned ABI as the editor and no shared edit session.
+        let code = if let Some(decode) = lib.decode_compute.filter(|_| full) {
+            let mut context = LinearContext {
+                jxl: None,
+                camera: Default::default(),
+                cancelled: &|| false,
+                path,
+                adoption: std::sync::Mutex::new(EntropyAdoption::default()),
+            };
+            let entropy =
+                crate::raw_compute::entropy_enabled().then_some(entropy_callback as EntropyCompute);
+            unsafe {
+                decode(
+                    wide.as_ptr(),
+                    &mut frame,
+                    error.as_mut_ptr(),
+                    Some(bayer),
+                    entropy,
+                    (&mut context as *mut LinearContext<'_>).cast(),
+                    Some(warm_loupe),
+                )
+            }
+        } else {
+            unsafe {
+                (lib.decode)(
+                    wide.as_ptr(),
+                    i32::from(full),
+                    &mut frame,
+                    error.as_mut_ptr(),
+                )
+            }
         };
+        if let Some(source) = &source {
+            crate::dng::release_jxl_frame_source(source);
+        }
         ensure!(code == 0, "RAW 解码：{}", text(&error));
         let owned = OwnedFrame {
             frame,
@@ -1335,14 +1642,7 @@ mod desktop {
                 "invalid native bitmap dimensions"
             );
             geometry([frame.width as usize, frame.height as usize]);
-            let mut rgba = Vec::with_capacity(n * 4);
-            for p in bytes.chunks_exact(channels) {
-                if channels < 3 {
-                    rgba.extend([p[0], p[0], p[0], 255]);
-                } else {
-                    rgba.extend([p[0], p[1], p[2], 255]);
-                }
-            }
+            let rgba = bitmap_rgba(bytes, channels, frame.width as usize)?;
             let mut pixels = Pixels {
                 width: frame.width as usize,
                 height: frame.height as usize,
@@ -1368,6 +1668,26 @@ mod desktop {
     mod linear_abi_tests {
         use super::*;
         #[test]
+        fn loupe_parallel_bitmap_matches_scalar_across_row_boundaries() {
+            for channels in 1..=4 {
+                let bytes: Vec<u8> = (0..(301 * 301 * channels))
+                    .map(|i| (i * 17) as u8)
+                    .collect();
+                let reference: Vec<u8> = bytes
+                    .chunks_exact(channels)
+                    .flat_map(|p| {
+                        if channels < 3 {
+                            [p[0], p[0], p[0], 255]
+                        } else {
+                            [p[0], p[1], p[2], 255]
+                        }
+                    })
+                    .collect();
+                assert_eq!(bitmap_rgba(&bytes, channels, 301).unwrap(), reference);
+                assert!(bitmap_rgba(&bytes[..bytes.len() - 1], channels, 301).is_err());
+            }
+        }
+        #[test]
         fn linear_info_layout_matches_the_native_abi() {
             assert_eq!(std::mem::size_of::<LinearInfo>(), 320);
             assert_eq!(std::mem::align_of::<LinearInfo>(), 8);
@@ -1388,6 +1708,8 @@ mod desktop {
             assert_eq!(std::mem::size_of::<EntropyParams>(), 20);
             assert_eq!(std::mem::align_of::<EntropyParams>(), 4);
             assert_eq!(std::mem::offset_of!(EntropyParams, channels), 16);
+            assert_eq!(std::mem::size_of::<BayerStream>(), 56);
+            assert_eq!(std::mem::offset_of!(BayerStream, layout), 20);
         }
         #[test]
         fn entropy_parse_failure_records_real_attempt_and_leaves_destination_untouched() {
@@ -1395,6 +1717,8 @@ mod desktop {
                 let missing = tempfile::tempdir().unwrap();
                 let path = missing.path().join("missing.arw");
                 let mut context = LinearContext {
+                    jxl: None,
+                    camera: Default::default(),
                     path: &path,
                     cancelled: &|| false,
                     adoption: std::sync::Mutex::new(EntropyAdoption::default()),
@@ -1425,6 +1749,8 @@ mod desktop {
         #[test]
         fn entropy_cancellation_records_no_committed_output() {
             let mut context = LinearContext {
+                jxl: None,
+                camera: Default::default(),
                 path: Path::new("unused.arw"),
                 cancelled: &|| true,
                 adoption: std::sync::Mutex::new(EntropyAdoption::default()),
@@ -1527,13 +1853,21 @@ pub fn develop_linear(
 ) -> Result<LinearDeveloped> {
     #[cfg(any(windows, target_os = "macos"))]
     {
-        desktop::develop_linear(path, settings, cancelled)
+        desktop::develop_linear(path, settings, cancelled, false).map(|(frame, _)| frame)
     }
     #[cfg(not(any(windows, target_os = "macos")))]
     {
         let _ = (path, settings, cancelled);
         anyhow::bail!("此构建没有高精度 RAW 显影器")
     }
+}
+#[cfg(any(windows, target_os = "macos"))]
+pub(crate) fn develop_culling(
+    path: &Path,
+    settings: &DevelopSettings,
+    cancelled: &(dyn Fn() -> bool + Sync),
+) -> Result<(LinearDeveloped, Option<crate::raw_compute::CameraStripes>)> {
+    desktop::develop_linear(path, settings, cancelled, true)
 }
 pub fn cancel_develop() {
     #[cfg(any(windows, target_os = "macos"))]

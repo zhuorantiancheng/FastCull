@@ -28,7 +28,15 @@ pub fn encode(s: &str) -> String {
     if s.is_empty() {
         return "~".into();
     }
-    s.as_bytes().iter().map(|b| format!("{b:02x}")).collect()
+    // A recipe with an embedded Look can exceed 100 KiB. Its fingerprint
+    // uses this exact lowercase encoding on each display edit.
+    const DIGITS: &[u8; 16] = b"0123456789abcdef";
+    let mut out = String::with_capacity(s.len() * 2);
+    for b in s.bytes() {
+        out.push(DIGITS[(b >> 4) as usize] as char);
+        out.push(DIGITS[(b & 15) as usize] as char);
+    }
+    out
 }
 pub fn decode(s: &str) -> Result<String> {
     if s == "~" {

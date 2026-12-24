@@ -10,9 +10,15 @@ use fastcull::{
     state,
     xmp::{Updates, Values},
 };
-use std::{collections::HashMap, path::PathBuf, sync::Arc, time::Instant};
+use std::{
+    collections::{BTreeSet, HashMap},
+    path::PathBuf,
+    sync::Arc,
+    time::Instant,
+};
 
 const RED: Color32 = Color32::from_rgb(201, 79, 79);
+const ROTATION_PENDING: &str = "正在读取 Lightroom 的裁切和旋转信息，请稍后再试。";
 const COLORS: [(&str, Color32); 5] = [
     ("Red", Color32::from_rgb(206, 75, 66)),
     ("Yellow", Color32::from_rgb(226, 185, 55)),
@@ -23,6 +29,7 @@ const COLORS: [(&str, Color32); 5] = [
 
 struct Texture {
     handle: TextureHandle,
+    packed_source: Option<[usize; 2]>,
     bytes: usize,
     used: u64,
 }
@@ -62,6 +69,7 @@ impl TextureCache {
             i,
             Texture {
                 handle: t,
+                packed_source: None,
                 bytes,
                 used: self.clock,
             },
@@ -93,9 +101,12 @@ struct Photo {
     develop_loaded: bool,
     crop_edited: bool,
     orientation_edited: bool,
+    rating_edited: bool,
     full_size: Option<Vec2>,
     exposure_base: Option<i32>,
     exposure_delta: f64,
+    exposure_edited: bool,
+    balance_edited: bool,
     info: Option<ArwInfo>,
     values: Values,
     loaded: bool,
@@ -109,6 +120,7 @@ struct Photo {
 impl Photo {
     fn apply_raw_saved(&mut self, values: Values, updates: Updates) {
         if updates.exposure.is_some() {
+            self.exposure_edited = true;
             self.values.exposure = values.exposure;
             self.exposure_base = values.exposure;
             self.exposure_delta = 0.;
@@ -117,6 +129,7 @@ impl Photo {
             self.values.rating = values.rating;
         }
         if updates.white_balance.is_some() {
+            self.balance_edited = true;
             self.values.white_balance = values.white_balance;
         }
         if updates.crop.is_some() {
@@ -135,6 +148,11 @@ impl Photo {
         self.develop_loaded = true;
     }
     fn apply_develop_baseline(&mut self, baseline: crate::exposure::Baseline) {
+        if !self.balance_edited
+            && let Some(wb) = baseline.white_balance
+        {
+            self.values.white_balance = Some(wb.into());
+        }
         if self.exposure_base.is_none() {
             self.exposure_base = baseline.exposure;
             if let Some(e) = baseline.exposure {
@@ -158,6 +176,15 @@ impl Photo {
             .orientation
             .unwrap_or_else(|| self.info.as_ref().map_or(1, |i| i.orientation))
     }
+    fn catalog_exposure(&self) -> Option<i32> {
+        self.values.exposure.filter(|_| self.exposure_edited)
+    }
+}
+struct PreviewDraw {
+    renderer: Arc<crate::exposure_preview::Preview>,
+    display: crate::raw_preview::DisplayState,
+    #[cfg(any(windows, target_os = "macos"))]
+    linear: Option<Arc<crate::raw_preview::LinearTexture>>,
 }
 pub struct App {
     settings: crate::settings::Settings,
@@ -169,11 +196,15 @@ pub struct App {
     raw_smoke_started: bool,
     raw_smoke_at: Option<Instant>,
     raw_prewarmed: bool,
+    raw_device_started: bool,
+    raw_candidate: Option<usize>,
     raw_prewarm_at: Option<Instant>,
     crop_editor: Option<crate::crop_ui::Editor>,
     crop_requested: bool,
     baselines: crate::exposure::Baselines,
     exposure_preview: Option<Arc<crate::exposure_preview::Preview>>,
+    #[cfg(any(windows, target_os = "macos"))]
+    scenes: crate::cull_raw::Scenes,
     compare: Option<Compare>,
     compare_sizes: [Vec2; 2],
     compare_ppp: f32,
@@ -193,7 +224,10 @@ pub struct App {
     filter_editor: crate::filter_ui::Editor,
     folder_editor: crate::folder_ui::Editor,
     mover: Option<crate::move_jobs::Mover>,
-    close_after_moves: bool,
+    close_after_moves: Option<CloseChoice>,
+    photo_job: Option<crate::photo_jobs::Job>,
+    pending_deletions: BTreeSet<usize>,
+    photo_status: String,
     filter_dirty: bool,
     grid: bool,
     zoom: bool,
@@ -206,6 +240,7 @@ pub struct App {
     started: Instant,
     first_draw: bool,
     grid_scroll: bool,
+    grid_columns: usize,
     smoke: Option<Smoke>,
     prefetched: std::collections::HashSet<(usize, Level)>,
     direction: isize,
@@ -343,7 +378,9 @@ impl App {
         );
         let count = paths.len();
         let mut folder_editor = crate::folder_ui::Editor::new(&paths, session.as_ref());
-        folder_editor.open = false;
+        let test_tree = std::env::var_os("FASTCULL_SMOKE_DIR").is_some()
+            && std::env::var_os("FASTCULL_TREE_SMOKE").is_some();
+        folder_editor.open = test_tree;
         let smoke = std::env::var_os("FASTCULL_SMOKE_DIR").map(|d| Smoke {
             dir: PathBuf::from(d),
             step: 0,
@@ -369,13 +406,20 @@ impl App {
             raw_smoke_started: false,
             raw_smoke_at: None,
             raw_prewarmed: false,
+            raw_device_started: false,
+            raw_candidate: None,
             raw_prewarm_at: None,
             crop_editor: None,
             crop_requested: false,
             mover: None,
-            close_after_moves: false,
+            close_after_moves: None,
+            photo_job: None,
+            pending_deletions: BTreeSet::new(),
+            photo_status: String::new(),
             baselines,
             exposure_preview,
+            #[cfg(any(windows, target_os = "macos"))]
+            scenes: Default::default(),
             compare: None,
             compare_sizes: [Vec2::ZERO; 2],
             compare_ppp: 1.,
@@ -401,7 +445,11 @@ impl App {
             current: 0,
             visible: (0..count).collect(),
             filters: Default::default(),
-            filter_editor: crate::filter_ui::Editor::opened(),
+            filter_editor: if test_tree {
+                Default::default()
+            } else {
+                crate::filter_ui::Editor::opened()
+            },
             filter_dirty: false,
             grid: false,
             zoom: false,
@@ -412,6 +460,7 @@ impl App {
             started: Instant::now(),
             first_draw: false,
             grid_scroll: false,
+            grid_columns: 6,
             smoke,
             prefetched: Default::default(),
             direction: 1,
@@ -442,7 +491,8 @@ impl App {
         let has_requests = !requests.is_empty();
         for request in requests {
             let result = (|| -> Result<()> {
-                anyhow::ensure!(!self.close_after_moves, "已请求完成移动后关闭");
+                anyhow::ensure!(self.close_after_moves.is_none(), "已请求完成移动后关闭");
+                anyhow::ensure!(self.photo_job.is_none(), "请先完成当前照片操作");
                 let mover = self
                     .mover
                     .as_mut()
@@ -513,7 +563,7 @@ impl App {
                 crate::move_jobs::Event::Finished { error: Some(e), .. } => {
                     log::error!("Bridge move: {e}");
                     self.error = Some(format!("移动未全部完成：{e}"));
-                    self.close_after_moves = false;
+                    self.close_after_moves = None;
                 }
                 _ => {}
             }
@@ -526,9 +576,10 @@ impl App {
             }
             self.folder_editor.move_status.clone_from(&mover.status);
         }
-        if self.close_after_moves && self.mover.as_ref().is_none_or(|m| m.jobs == 0) {
-            self.close_after_moves = false;
-            self.finish_close(ctx, false);
+        if self.mover.as_ref().is_none_or(|m| m.jobs == 0)
+            && let Some(choice) = self.close_after_moves.take()
+        {
+            self.finish_close(ctx, choice);
         }
     }
     fn go(&mut self, i: usize) {
@@ -591,24 +642,37 @@ impl App {
             self.zoom_started = self.zoom.then(Instant::now);
         }
     }
-    fn next(&mut self, d: isize) {
-        if let Some(i) = fastcull::filtering::step_visible(&self.visible, self.current, d) {
-            if self
-                .compare
-                .as_ref()
-                .is_some_and(|c| c.indices[1 - c.active] == i)
-            {
-                if let Some(j) = fastcull::filtering::step_visible(&self.visible, i, d) {
-                    self.folder_editor
-                        .select(j, &self.visible, egui::Modifiers::NONE);
-                    self.go(j);
-                }
-                return;
+    fn navigation_target(&self, d: isize) -> Option<usize> {
+        let step = |i, delta| fastcull::filtering::step_visible(&self.visible, i, delta);
+        let mut target = step(self.current, d)?;
+        if let Some(c) = &self.compare
+            && target == c.indices[1 - c.active]
+        {
+            // A clamped step at an edge must not select the reference.
+            let beyond = step(target, d.signum())?;
+            if beyond == target {
+                return None;
             }
-            self.folder_editor
-                .select(i, &self.visible, egui::Modifiers::NONE);
-            self.go(i);
+            target = beyond;
         }
+        (target != self.current).then_some(target)
+    }
+    fn navigate_to(&mut self, target: usize) {
+        self.folder_editor
+            .select(target, &self.visible, egui::Modifiers::NONE);
+        self.go(target);
+    }
+    fn next(&mut self, d: isize) {
+        if let Some(target) = self.navigation_target(d) {
+            self.navigate_to(target);
+        }
+    }
+    fn enter_grid(&mut self) {
+        self.crop_requested = false;
+        self.compare = None;
+        self.pending_focus = None;
+        self.grid = true;
+        self.grid_scroll = true;
     }
     fn refilter(&mut self) {
         self.filter_editor.invalidate();
@@ -657,7 +721,7 @@ impl App {
             log::info!(
                 "100% requested image={} cached={}",
                 self.current,
-                self.full.items.contains_key(&self.current)
+                self.has_detail(self.current)
             );
         }
     }
@@ -669,11 +733,13 @@ impl App {
         let saved_updates = u.clone();
         match self.pool.write_xmp(self.current, &u) {
             Ok(_) => {
-                self.photos[self.current].crop_edited |= u.crop.is_some();
-                self.photos[self.current].orientation_edited |= u.orientation.is_some();
-                let v = &mut self.photos[self.current].values;
+                let photo = &mut self.photos[self.current];
+                photo.crop_edited |= u.crop.is_some();
+                photo.orientation_edited |= u.orientation.is_some();
+                let v = &mut photo.values;
                 if let Some(r) = u.rating {
                     v.rating = Some(r);
+                    photo.rating_edited = true;
                 }
                 if let Some(l) = u.label {
                     v.label = Some(l);
@@ -686,6 +752,7 @@ impl App {
                 }
                 if let Some(e) = u.exposure {
                     v.exposure = Some(e);
+                    photo.exposure_edited = true;
                 }
                 if let Some(crop) = u.crop {
                     v.crop = Some(crop);
@@ -709,16 +776,128 @@ impl App {
         }
     }
     fn rating(&mut self, r: u8) {
+        self.photo_status.clear();
         self.save(Updates {
             rating: Some(r),
             ..Default::default()
         });
+    }
+    fn rate_selected(&mut self, ctx: &egui::Context, rating: u8) {
+        let indices = self
+            .folder_editor
+            .visible_selection(self.current, &self.visible);
+        if indices.is_empty() || self.photo_job.is_some() {
+            return;
+        }
+        if indices.iter().any(|&i| self.moving(i)) {
+            self.error = Some("等待所选照片移动完成后再修改星级".into());
+            return;
+        }
+        if indices == [self.current] && self.photos[self.current].loaded {
+            self.rating(rating);
+            return;
+        }
+        let job = crate::photo_jobs::rate(
+            ctx,
+            indices,
+            rating,
+            self.pool.locations(),
+            self.session.clone(),
+        );
+        self.start_photo_job(job);
+    }
+    fn start_photo_job(&mut self, job: std::io::Result<crate::photo_jobs::Job>) {
+        self.photo_status.clear();
+        self.error = None;
+        match job {
+            Ok(job) => self.photo_job = Some(job),
+            Err(error) => self.error = Some(format!("无法开始照片操作：{error}")),
+        }
+    }
+    fn toggle_pending_deletion(&mut self) {
+        if self.session.is_some() {
+            self.error = Some("请在 Lightroom Classic 中删除目录照片".into());
+            return;
+        }
+        let indices = self
+            .folder_editor
+            .visible_selection(self.current, &self.visible);
+        if indices.iter().all(|i| self.pending_deletions.contains(i)) {
+            for i in indices {
+                self.pending_deletions.remove(&i);
+            }
+        } else {
+            self.pending_deletions.extend(indices);
+        }
+    }
+    fn photo_dialogs(&mut self, ctx: &egui::Context) {
+        let title = self
+            .photo_job
+            .as_ref()
+            .map(|job| job.title.as_str())
+            .or_else(|| {
+                self.close_after_moves
+                    .is_some()
+                    .then_some("正在等待移动完成")
+            });
+        if let Some(title) = title {
+            egui::Modal::new(egui::Id::new("photo-operation")).show(ctx, |ui| {
+                ui.horizontal(|ui| {
+                    ui.spinner();
+                    ui.label(title);
+                });
+            });
+        }
+    }
+    fn receive_photo_job(&mut self, ctx: &egui::Context) {
+        use crate::photo_jobs::Result as Operation;
+        let Some(job) = &self.photo_job else { return };
+        let result = job.result.try_recv();
+        if matches!(result, Err(std::sync::mpsc::TryRecvError::Empty)) {
+            return;
+        }
+        self.photo_job = None;
+        match result {
+            Ok(Operation::Rated {
+                rating,
+                saved,
+                failed,
+                error,
+            }) => {
+                for &i in &saved {
+                    self.photos[i].values.rating = Some(rating);
+                    self.photos[i].rating_edited = true;
+                }
+                self.filter_dirty = true;
+                self.photo_status = format!("已将 {} 张照片设为 {rating} 星", saved.len());
+                self.error = error.map(|error| format!("{failed} 张照片未完整保存。{error}"));
+            }
+            Ok(Operation::Recycled { removed, error }) => {
+                for &i in &removed {
+                    self.pool.cancel(i);
+                    self.pending_deletions.remove(&i);
+                }
+                self.folder_editor.remove_photos(&removed);
+                self.filter_dirty = true;
+                self.photo_status = format!("已将 {} 张照片移到回收站", removed.len());
+                if let Some(error) = error {
+                    self.error = Some(format!("删除未全部完成。{error}"));
+                } else {
+                    self.finish_close(ctx, CloseChoice::Direct);
+                }
+            }
+            Err(_) => self.error = Some("照片操作意外结束，请检查文件状态".into()),
+        }
     }
     fn flag(&mut self, f: &str) {
         self.save(Updates {
             flag: Some(f.to_owned()),
             ..Default::default()
         });
+    }
+    fn toggle_reject(&mut self) {
+        let rejected = self.photos[self.current].values.flag.as_deref() == Some("reject");
+        self.flag(if rejected { "" } else { "reject" });
     }
     fn label(&mut self, l: &str) {
         let value = if self.photos[self.current]
@@ -739,7 +918,7 @@ impl App {
     fn rotate(&mut self, d: i32) {
         self.pending_focus = None;
         if self.develop_pending(self.current) {
-            self.error = Some("正在读取 Lightroom 裁切和旋转，请稍后再试。".into());
+            self.error = Some(ROTATION_PENDING.into());
             return;
         }
         let p = &self.photos[self.current];
@@ -780,10 +959,21 @@ impl App {
             }
             return;
         }
-        if self.close_dialog || egui::Popup::is_any_open(ctx) {
+        if self.close_dialog
+            || self.photo_job.is_some()
+            || self.close_after_moves.is_some()
+            || egui::Popup::is_any_open(ctx)
+        {
             return;
         }
-        if ctx.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, Key::F)) {
+        if ctx.input_mut(|i| {
+            let pressed = i.events.iter().any(|event| {
+                matches!(event, egui::Event::Key {
+                key: Key::F, pressed: true, repeat: false, modifiers, ..
+            } if modifiers.command)
+            });
+            i.consume_key(egui::Modifiers::COMMAND, Key::F) && pressed
+        }) {
             self.filter_editor.open = !self.filter_editor.open;
             if self.filter_editor.open {
                 self.folder_editor.open = false;
@@ -805,6 +995,7 @@ impl App {
                     key,
                     pressed: true,
                     modifiers,
+                    repeat,
                     ..
                 } = event
                     && *modifiers == egui::Modifiers::NONE
@@ -837,6 +1028,8 @@ impl App {
                             | Key::Num3
                             | Key::Num4
                             | Key::Num5
+                            | Key::Delete
+                            | Key::Backspace
                             | Key::Num6
                             | Key::Num7
                             | Key::Num8
@@ -848,7 +1041,22 @@ impl App {
                             | Key::T
                     )
                 {
-                    keys.push(*key);
+                    // Holding an arrow scrolls. Holding M, F, T or a rating
+                    // key must never apply another action to the next photo.
+                    if !repeat
+                        || matches!(
+                            key,
+                            Key::ArrowUp
+                                | Key::ArrowDown
+                                | Key::ArrowLeft
+                                | Key::ArrowRight
+                                | Key::PageUp
+                                | Key::PageDown
+                                | Key::Space
+                        )
+                    {
+                        keys.push(*key);
+                    }
                     false
                 } else {
                     true
@@ -857,7 +1065,15 @@ impl App {
             keys
         });
         for key in keys {
+            if self.photo_job.is_some() || self.close_after_moves.is_some() {
+                break;
+            }
+            if key == Key::Escape && self.crop_requested {
+                self.crop_requested = false;
+                break;
+            }
             if matches!(key, Key::Escape | Key::Q) {
+                self.crop_requested = false;
                 self.close_dialog = true;
                 break;
             }
@@ -865,36 +1081,38 @@ impl App {
                 continue;
             }
             match key {
-                Key::G => {
-                    self.grid = true;
-                    self.grid_scroll = true;
-                }
+                Key::G => self.enter_grid(),
                 Key::D | Key::E | Key::Enter => {
                     self.grid = false;
                     self.compare = None;
                 }
                 Key::C => self.enter_compare(),
-                Key::F => self.set_zoom(!self.zoom),
+                Key::F if !self.grid => self.set_zoom(!self.zoom),
                 Key::R => self.retry_current(),
-                Key::T => self.begin_crop(),
+                Key::T => {
+                    self.toggle_crop_request();
+                    if self.crop_editor.is_some() || self.crop_requested {
+                        break;
+                    }
+                }
                 Key::M if self.folder_editor.direct => {
                     self.folder_editor.repeat_move(self.current, &self.visible);
                     self.submit_moves();
                 }
                 Key::Home => {
                     if let Some(&i) = self.visible.first() {
-                        self.go(i);
+                        self.navigate_to(i);
                     }
                 }
                 Key::End => {
                     if let Some(&i) = self.visible.last() {
-                        self.go(i);
+                        self.navigate_to(i);
                     }
                 }
                 Key::PageDown | Key::Space | Key::ArrowRight => self.next(1),
                 Key::PageUp | Key::ArrowLeft => self.next(-1),
-                Key::ArrowDown if self.grid => self.next(6),
-                Key::ArrowUp if self.grid => self.next(-6),
+                Key::ArrowDown if self.grid => self.next(self.grid_columns as isize),
+                Key::ArrowUp if self.grid => self.next(-(self.grid_columns as isize)),
                 Key::ArrowDown if self.zoom => {
                     self.move_view(Vec2::new(0., -100.), ctx.pixels_per_point())
                 }
@@ -902,14 +1120,16 @@ impl App {
                     self.move_view(Vec2::new(0., 100.), ctx.pixels_per_point())
                 }
                 Key::P => self.flag("pick"),
-                Key::X => self.flag("reject"),
+                Key::X => self.toggle_reject(),
                 Key::U => self.flag(""),
-                Key::Num0 => self.rating(0),
-                Key::Num1 => self.rating(1),
-                Key::Num2 => self.rating(2),
-                Key::Num3 => self.rating(3),
-                Key::Num4 => self.rating(4),
-                Key::Num5 => self.rating(5),
+                Key::Num0 => self.rate_selected(ctx, 0),
+                Key::Num1 => self.rate_selected(ctx, 1),
+                Key::Num2 => self.rate_selected(ctx, 2),
+                Key::Num3 => self.rate_selected(ctx, 3),
+                Key::Num4 => self.rate_selected(ctx, 4),
+                Key::Num5 => self.rate_selected(ctx, 5),
+                Key::Delete => self.toggle_pending_deletion(),
+                Key::Backspace if cfg!(target_os = "macos") => self.toggle_pending_deletion(),
                 Key::Num6 => self.label("Red"),
                 Key::Num7 => self.label("Yellow"),
                 Key::Num8 => self.label("Green"),
@@ -1026,7 +1246,7 @@ impl App {
         self.zoom = self.compare.as_ref().unwrap().views[side].zoom > 0.;
     }
     fn develop_pending(&self, i: usize) -> bool {
-        !self.photos[i].develop_loaded
+        self.photos.get(i).is_some_and(|p| !p.develop_loaded)
             && self
                 .session
                 .as_ref()
@@ -1048,6 +1268,9 @@ impl App {
                 photo.apply_develop_baseline(baseline);
             }
         }
+        if self.error.as_deref() == Some(ROTATION_PENDING) && !self.develop_pending(self.current) {
+            self.error = None;
+        }
     }
     fn receive_metadata(&mut self) {
         for message in self.pool.take_metadata() {
@@ -1056,7 +1279,11 @@ impl App {
             match message.result {
                 Ok(values) => {
                     if !photo.loaded {
+                        let rating = photo.values.rating;
                         photo.values = values;
+                        if photo.rating_edited {
+                            photo.values.rating = rating;
+                        }
                         photo.develop_loaded = false;
                     }
                     photo.loaded = true;
@@ -1101,6 +1328,9 @@ impl App {
         } else if self.zoom || self.crop_requested || self.crop_editor.is_some() {
             full_indices.push(self.current);
         }
+        // Leave warmed JPEGs in the bounded CPU queue when the RAW texture
+        // already supplies native pixels, including both comparison panes.
+        full_indices.retain(|&i| self.raw_full_size(i).is_none());
         for slot in 0..16 {
             if slot > 0 && uploads_started.elapsed() >= std::time::Duration::from_millis(5) {
                 ctx.request_repaint();
@@ -1117,20 +1347,53 @@ impl App {
                 continue;
             }
             match message.result {
-                Ok((info, p)) => {
+                Ok((info, mut p)) => {
                     let photo = &mut self.photos[i];
                     self.filter_dirty |= photo.info.is_none();
                     photo.info = Some(info);
                     photo.ms = message.ms;
                     photo.image_errors.remove(&message.task.level);
+                    let size = p.size;
+                    let limit = ctx.input(|input| input.max_texture_side);
+                    let packed = size.iter().any(|&n| n > limit);
+                    if packed {
+                        let layout = crate::raw_preview::texture_extent(size, limit).filter(|_| {
+                            message.task.level == Level::Full
+                                && cfg!(any(windows, target_os = "macos"))
+                                && self.exposure_preview.is_some()
+                        });
+                        let Some(layout) = layout else {
+                            photo.image_errors.insert(
+                                message.task.level,
+                                "原图尺寸超出显卡纹理上限，可继续查看适屏预览".into(),
+                            );
+                            continue;
+                        };
+                        let capacity = layout[0] * layout[1];
+                        if p.pixels
+                            .try_reserve_exact(capacity - p.pixels.len())
+                            .is_err()
+                        {
+                            photo.image_errors.insert(
+                                message.task.level,
+                                "可用内存不足，无法显示全尺寸照片".into(),
+                            );
+                            continue;
+                        }
+                        p.pixels.resize(capacity, Color32::TRANSPARENT);
+                        p.size = layout;
+                    }
                     let t = ctx.load_texture(
                         format!("{}-{:?}", i, message.task.level),
                         p,
                         TextureOptions::LINEAR,
                     );
                     if message.task.level == Level::Full {
-                        self.photos[i].full_size = Some(t.size_vec2());
+                        self.photos[i].full_size = Some(Vec2::new(size[0] as f32, size[1] as f32));
                         self.full.insert_near(i, t, self.current);
+                        if packed && let Some(texture) = self.full.items.get_mut(&i) {
+                            texture.packed_source = Some(size);
+                        }
                         ctx.request_repaint();
                         break;
                     } else if let Level::Fit(edge) = message.task.level {
@@ -1154,7 +1417,7 @@ impl App {
             return;
         }
         let cached = match level {
-            Level::Full => self.full.items.contains_key(&i),
+            Level::Full => self.has_detail(i),
             Level::Fit(edge) => {
                 self.full.items.contains_key(&i)
                     || (self.fit.items.contains_key(&i) && self.photos[i].fit_edge_loaded >= edge)
@@ -1167,12 +1430,14 @@ impl App {
         }
     }
     fn fast_thumb_available(&self, i: usize) -> bool {
-        self.photos[i].info.as_ref().is_some_and(|info| {
-            info.bitmap_thumbnail.is_some()
-                || (info.thumbnail.len > 0 && info.thumbnail.offset != info.preview.offset)
-        })
+        self.photos[i]
+            .info
+            .as_ref()
+            .is_some_and(|info| info.has_fast_thumb())
     }
     fn retry_current(&mut self) {
+        #[cfg(any(windows, target_os = "macos"))]
+        self.scenes.invalidate(self.current);
         self.photos[self.current].image_errors.clear();
         self.photos[self.current].metadata_error = None;
         self.photos[self.current].loaded = false;
@@ -1182,20 +1447,177 @@ impl App {
         self.prefetched.clear();
         self.error = None;
     }
-    fn preview_for(&self, i: usize) -> Option<(Arc<crate::exposure_preview::Preview>, f32)> {
-        let p = &self.photos[i];
-        p.exposure_base?;
-        let delta = p.values.exposure?;
-        let preview = self.exposure_preview.as_ref()?.clone();
-        (delta != 0).then_some((preview, delta as f32 / 1_000_000.))
+    fn cull_raw_enabled(&self) -> bool {
+        cfg!(any(windows, target_os = "macos"))
+            && !self.settings.disable_cull_raw
+            && self.exposure_preview.is_some()
     }
-    fn finish_close(&mut self, ctx: &egui::Context, sync: bool) {
-        if self.mover.as_ref().is_some_and(|m| m.jobs > 0) {
-            self.close_after_moves = true;
+    #[cfg(any(windows, target_os = "macos"))]
+    fn update_scenes(&mut self, ctx: &egui::Context) {
+        let Some(renderer) = &self.exposure_preview else {
+            return;
+        };
+        let mut wanted = Vec::new();
+        let mut neighbor = None;
+        if self.cull_raw_enabled()
+            && !self.grid
+            && !self.visible.is_empty()
+            && !self.raw_windows.busy()
+            && self.close_after_moves.is_none()
+        {
+            let other = self.compare.as_ref().map(|c| c.indices[1 - c.active]);
+            let next = if other.is_none()
+                && self.photo_job.is_none()
+                && !self.close_dialog
+                && self.pool.room_for_raw_neighbor()
+                && renderer.discrete_gpu()
+                && !std::env::var("FASTCULL_CULL_PREFETCH").is_ok_and(|v| v == "0")
+            {
+                self.navigation_target(self.direction)
+            } else {
+                None
+            };
+            let mut small_enough = false;
+            for i in std::iter::once(self.current).chain(other).chain(next) {
+                let speculative = next == Some(i);
+                let photo = &self.photos[i];
+                if self.moving(i)
+                    || !photo.loaded
+                    || photo.metadata_error.is_some()
+                    || !crate::raw_editor::supported(&self.paths[i])
+                    || !(speculative
+                        || self.fit.items.contains_key(&i)
+                        || self.full.items.contains_key(&i))
+                {
+                    continue;
+                }
+                let pixels = photo
+                    .info
+                    .as_ref()
+                    .and_then(|m| m.image_size.or(m.raw_size))
+                    .map(|(w, h)| u64::from(w) * u64::from(h));
+                let fits = pixels.is_some_and(|n| (1..=36_000_000).contains(&n));
+                if i == self.current {
+                    small_enough = fits;
+                }
+                if speculative && !(small_enough && fits) {
+                    continue;
+                }
+                // Bound speculative development. For large originals only
+                // request full sensor resolution when explicitly zoomed in.
+                let zoomed = self.compare.as_ref().map_or(self.zoom, |c| {
+                    c.indices
+                        .iter()
+                        .zip(c.views.iter())
+                        .any(|(&index, view)| index == i && view.zoom > 0.)
+                });
+                let limit = if other.is_some() {
+                    36_000_000
+                } else {
+                    60_000_000
+                };
+                let edge = if zoomed || pixels.is_some_and(|n| n > 0 && n <= limit) {
+                    0
+                } else {
+                    4096
+                };
+                let target = crate::cull_raw::Target {
+                    index: i,
+                    path: self.paths[i].clone(),
+                    balance: photo.values.white_balance.as_ref().and_then(|w| w.edit()),
+                    edge,
+                };
+                if speculative {
+                    neighbor = Some(target);
+                } else {
+                    wanted.push(target);
+                }
+            }
+        }
+        self.scenes.update(ctx, renderer, &wanted, neighbor);
+    }
+    fn has_detail(&self, i: usize) -> bool {
+        self.full.items.contains_key(&i) || self.raw_full_size(i).is_some()
+    }
+    fn raw_full_size(&self, _index: usize) -> Option<Vec2> {
+        #[cfg(any(windows, target_os = "macos"))]
+        if self.cull_raw_enabled()
+            && let Some(scene) = self.scenes.get(_index)
+            && scene.full
+        {
+            return Some(scene.texture.size_vec2());
+        }
+        None
+    }
+    fn preview_for(&self, i: usize, _zoomed: bool) -> Option<PreviewDraw> {
+        let p = &self.photos[i];
+        let renderer = self.exposure_preview.as_ref()?.clone();
+        #[cfg(any(windows, target_os = "macos"))]
+        if self.cull_raw_enabled()
+            && let Some(scene) = self.scenes.get(i)
+            && (!_zoomed || scene.full)
+        {
+            return Some(PreviewDraw {
+                renderer,
+                linear: Some(scene.texture.clone()),
+                display: scene.display(p.values.exposure).into(),
+            });
+        }
+        let ev = p.exposure_base.and(p.values.exposure).unwrap_or(0);
+        let packed_source = self.full.items.get(&i).and_then(|t| t.packed_source);
+        if ev == 0 && packed_source.is_none() {
+            return None;
+        }
+        Some(PreviewDraw {
+            renderer,
+            #[cfg(any(windows, target_os = "macos"))]
+            linear: None,
+            display: crate::raw_preview::DisplayState {
+                settings: crate::raw_preview::Settings {
+                    exposure: (f64::from(ev) / 1_000_000.) as f32,
+                    ..Default::default()
+                },
+                provenance: None,
+                packed_source,
+            },
+        })
+    }
+    fn finish_close(&mut self, ctx: &egui::Context, choice: CloseChoice) {
+        self.finish_close_with(ctx, choice, crate::photo_jobs::recycle);
+    }
+    fn finish_close_with(
+        &mut self,
+        ctx: &egui::Context,
+        choice: CloseChoice,
+        recycle: impl FnOnce(
+            &egui::Context,
+            Vec<(usize, PathBuf)>,
+        ) -> std::io::Result<crate::photo_jobs::Job>,
+    ) {
+        if matches!(choice, CloseChoice::Cancel) {
             self.close_dialog = false;
-            self.folder_editor.move_status = "完成移动后自动关闭".into();
             return;
         }
+        if self.photo_job.is_some() {
+            return;
+        }
+        if self.mover.as_ref().is_some_and(|m| m.jobs > 0) {
+            self.close_after_moves = Some(choice);
+            self.close_dialog = false;
+            return;
+        }
+        if matches!(choice, CloseChoice::Recycle) && !self.pending_deletions.is_empty() {
+            let items = self
+                .pending_deletions
+                .iter()
+                .map(|&i| (i, self.paths[i].clone()))
+                .collect();
+            let job = recycle(ctx, items);
+            self.close_dialog = false;
+            self.start_photo_job(job);
+            return;
+        }
+        let sync = matches!(choice, CloseChoice::Sync);
         let result = (|| -> Result<()> {
             if sync || !self.folder_editor.blocked {
                 self.folder_editor.persist()?;
@@ -1224,6 +1646,8 @@ impl App {
         }
         c.active = side;
         self.current = c.indices[side];
+        self.folder_editor
+            .select(self.current, &self.visible, egui::Modifiers::NONE);
         self.navigation_at = Instant::now();
         self.zoom = c.views[side].zoom > 0.;
         self.pool.navigate(self.current);
@@ -1270,6 +1694,13 @@ impl App {
                     {
                         self.activate_compare(side);
                     }
+                    #[cfg(any(windows, target_os = "macos"))]
+                    if let Some(status) = self
+                        .scenes
+                        .status(i, self.compare.as_ref().unwrap().views[side].zoom > 0.)
+                    {
+                        ui.weak(status);
+                    }
                     ui.add(
                         egui::Label::new(
                             self.paths[i]
@@ -1309,7 +1740,7 @@ impl App {
                     self.request(i, Level::Full);
                 }
                 let full = self.full.get(i);
-                let loaded_full = full.is_some();
+                let loaded_full = full.is_some() || self.raw_full_size(i).is_some();
                 let native = self.native_size(i);
                 let source = self.source_size(i, view.zoom > 0.);
                 let texture = full
@@ -1388,7 +1819,7 @@ impl App {
                         view.pan * native_size * actual_zoom / ctx.pixels_per_point(),
                         ctx.pixels_per_point(),
                         self.source_size(i, actual_zoom > 0.),
-                        self.preview_for(i),
+                        self.preview_for(i, actual_zoom > 0.),
                         self.photos[i].values.crop,
                     );
                     self.focus_overlay.paint(
@@ -1434,21 +1865,28 @@ impl App {
         if self.visible.len() < 2 {
             return;
         }
+        self.crop_requested = false;
         if self.compare.is_none() {
-            let other = self
-                .visible
-                .iter()
-                .copied()
-                .find(|i| *i > self.current)
-                .or_else(|| self.visible.iter().copied().find(|i| *i != self.current))
-                .unwrap();
+            let selected = self
+                .folder_editor
+                .visible_selection(self.current, &self.visible);
+            let other = if selected.len() == 2 && selected.contains(&self.current) {
+                selected.into_iter().find(|i| *i != self.current).unwrap()
+            } else {
+                self.visible
+                    .iter()
+                    .copied()
+                    .find(|i| *i > self.current)
+                    .or_else(|| self.visible.iter().copied().find(|i| *i != self.current))
+                    .unwrap()
+            };
             self.compare = Some(Compare {
                 indices: [self.current, other],
                 views: [View::default(); 2],
                 active: 1,
                 linked: true,
             });
-            self.go(other);
+            self.navigate_to(other);
             self.zoom = false;
         }
         self.grid = false;
@@ -1465,10 +1903,14 @@ impl App {
         let enabled = !self.visible.is_empty()
             && self.photos[self.current].loaded
             && !self.moving(self.current);
+        let selection = self
+            .folder_editor
+            .visible_selection(self.current, &self.visible);
+        let batch = selection.len() > 1;
         ui.horizontal_wrapped(|ui| {
             for (label, value, hint) in [
                 ("拾取", "pick", "拾取（P）"),
-                ("拒绝", "reject", "拒绝（X）"),
+                ("拒绝", "reject", "拒绝 / 取消拒绝（X）"),
                 ("未标记", "", "清除旗标（U）"),
             ] {
                 let selected = self.photos[self.current]
@@ -1482,95 +1924,149 @@ impl App {
                     .on_hover_text(hint)
                     .clicked()
                 {
-                    self.flag(value);
+                    if value == "reject" {
+                        self.toggle_reject();
+                    } else {
+                        self.flag(value);
+                    }
                 }
             }
             ui.separator();
             control_group(ui, 126., |ui| {
-                let mut rating = self.photos[self.current].values.rating.unwrap_or(0);
-                if rating_control(ui, &mut rating, enabled) {
-                    self.rating(rating);
+                let rating = selection
+                    .first()
+                    .map(|&i| self.photos[i].values.rating.unwrap_or(0));
+                let rating = rating.filter(|&r| {
+                    selection
+                        .iter()
+                        .all(|&i| self.photos[i].values.rating.unwrap_or(0) == r)
+                });
+                let can_rate = !selection.is_empty() && selection.iter().all(|&i| !self.moving(i));
+                if let Some(rating) = rating_buttons(ui, rating, can_rate, !batch) {
+                    self.rate_selected(ui.ctx(), rating);
                 }
             });
-            ui.separator();
-            control_group(ui, 120., |ui| {
-                for ((label, color), name) in COLORS.into_iter().zip([
-                    "红色（6）",
-                    "黄色（7）",
-                    "绿色（8）",
-                    "蓝色（9）",
-                    "紫色",
-                ]) {
-                    let selected = self.photos[self.current]
-                        .values
-                        .label
-                        .as_deref()
-                        .is_some_and(|v| v.eq_ignore_ascii_case(label));
-                    if ui
-                        .add_enabled_ui(enabled, |ui| {
-                            let (rect, response) =
-                                ui.allocate_exact_size(Vec2::splat(20.), egui::Sense::click());
-                            let painter = ui.painter();
-                            painter.circle_filled(
-                                rect.center(),
-                                6.,
-                                color.gamma_multiply(if enabled { 1. } else { 0.4 }),
-                            );
-                            if selected || response.hovered() {
-                                painter.circle_stroke(
-                                    rect.center(),
-                                    9.,
-                                    Stroke::new(
-                                        1.5,
-                                        if selected {
-                                            crate::appearance::palette(ui.ctx()).accent
-                                        } else {
-                                            crate::appearance::palette(ui.ctx()).muted
-                                        },
-                                    ),
-                                );
-                            }
-                            response.on_hover_cursor(egui::CursorIcon::PointingHand)
+            let marked = !selection.is_empty()
+                && selection.iter().all(|i| self.pending_deletions.contains(i));
+            if self.session.is_none()
+                && ui
+                    .add_enabled(
+                        !selection.is_empty(),
+                        egui::Button::new(if marked {
+                            "取消删除"
+                        } else {
+                            "标记删除"
                         })
-                        .inner
-                        .on_hover_text(name)
+                        .selected(marked),
+                    )
+                    .on_hover_text(if marked {
+                        "取消所选照片的待删除标记（Delete）"
+                    } else {
+                        "标记所选照片（Delete），退出时确认删除"
+                    })
+                    .clicked()
+            {
+                self.toggle_pending_deletion();
+            }
+            control_group(ui, 168., |ui| {
+                ui.separator();
+                ui.horizontal(|ui| {
+                    for ((label, color), name) in COLORS.into_iter().zip([
+                        "红色（6）",
+                        "黄色（7）",
+                        "绿色（8）",
+                        "蓝色（9）",
+                        "紫色",
+                    ]) {
+                        let selected = self.photos[self.current]
+                            .values
+                            .label
+                            .as_deref()
+                            .is_some_and(|v| v.eq_ignore_ascii_case(label));
+                        if ui
+                            .add_enabled_ui(enabled, |ui| {
+                                let (rect, response) =
+                                    ui.allocate_exact_size(Vec2::splat(20.), egui::Sense::click());
+                                let painter = ui.painter();
+                                painter.circle_filled(
+                                    rect.center(),
+                                    6.,
+                                    color.gamma_multiply(if enabled { 1. } else { 0.4 }),
+                                );
+                                if selected || response.hovered() {
+                                    painter.circle_stroke(
+                                        rect.center(),
+                                        9.,
+                                        Stroke::new(
+                                            1.5,
+                                            if selected {
+                                                crate::appearance::palette(ui.ctx()).accent
+                                            } else {
+                                                crate::appearance::palette(ui.ctx()).muted
+                                            },
+                                        ),
+                                    );
+                                }
+                                response.on_hover_cursor(egui::CursorIcon::PointingHand)
+                            })
+                            .inner
+                            .on_hover_text(if batch {
+                                format!("{name} · 仅当前照片")
+                            } else {
+                                name.into()
+                            })
+                            .clicked()
+                        {
+                            self.label(label);
+                        }
+                    }
+                });
+                ui.menu_button("更多", |ui| {
+                    let old_recovery = fastcull::recycle::legacy_directory();
+                    if self.session.is_none()
+                        && old_recovery.is_dir()
+                        && ui.button("打开旧恢复目录").clicked()
+                    {
+                        if let Err(e) = fastcull::platform::open_directory(&old_recovery) {
+                            self.error = Some(format!("无法打开恢复目录（{e}）"));
+                        }
+                        ui.close();
+                    }
+                    let rotate_ready = enabled
+                        && self.photos[self.current].info.is_some()
+                        && !self.develop_pending(self.current);
+                    if ui
+                        .add_enabled(rotate_ready, egui::Button::new("向左旋转  ["))
+                        .on_disabled_hover_text("等待读取照片和旋转信息")
                         .clicked()
                     {
-                        self.label(label);
+                        self.rotate(-1);
+                        ui.close();
                     }
-                }
-            });
-            ui.separator();
-            ui.menu_button("更多", |ui| {
-                if ui
-                    .add_enabled(enabled, egui::Button::new("向左旋转  ["))
-                    .clicked()
-                {
-                    self.rotate(-1);
-                    ui.close();
-                }
-                if ui
-                    .add_enabled(enabled, egui::Button::new("向右旋转  ]"))
-                    .clicked()
-                {
-                    self.rotate(1);
-                    ui.close();
-                }
-                ui.separator();
-                if ui
-                    .add_enabled(
-                        !self.visible.is_empty(),
-                        egui::Button::new("重试当前照片  R"),
-                    )
-                    .clicked()
-                {
-                    self.retry_current();
-                    ui.close();
-                }
-                if ui.button("打开日志  L").clicked() {
-                    let _ = fastcull::platform::open_directory(&crate::logger::directory());
-                    ui.close();
-                }
+                    if ui
+                        .add_enabled(rotate_ready, egui::Button::new("向右旋转  ]"))
+                        .on_disabled_hover_text("等待读取照片和旋转信息")
+                        .clicked()
+                    {
+                        self.rotate(1);
+                        ui.close();
+                    }
+                    ui.separator();
+                    if ui
+                        .add_enabled(
+                            !self.visible.is_empty(),
+                            egui::Button::new("重试当前照片  R"),
+                        )
+                        .clicked()
+                    {
+                        self.retry_current();
+                        ui.close();
+                    }
+                    if ui.button("打开日志  L").clicked() {
+                        let _ = fastcull::platform::open_directory(&crate::logger::directory());
+                        ui.close();
+                    }
+                });
             });
         });
         ui.horizontal_wrapped(|ui| {
@@ -1587,29 +2083,28 @@ impl App {
                 .on_hover_text("网格浏览（G）")
                 .clicked()
             {
-                self.grid = true;
-                self.grid_scroll = true;
+                self.enter_grid();
             }
             if ui
                 .add_enabled(
                     self.visible.len() >= 2,
                     egui::Button::new("对比 C").selected(!self.grid && self.compare.is_some()),
                 )
-                .on_hover_text("选择当前照片和另一张进行对比（C）")
+                .on_hover_text("对比两张所选照片；只选一张时与相邻照片对比（C）")
                 .clicked()
             {
                 self.enter_compare();
             }
             ui.separator();
             if ui
-                .add_enabled(!self.visible.is_empty(), egui::Button::new("◀"))
+                .add_enabled(self.navigation_target(-1).is_some(), egui::Button::new("◀"))
                 .on_hover_text("上一张（←）")
                 .clicked()
             {
                 self.next(-1);
             }
             if ui
-                .add_enabled(!self.visible.is_empty(), egui::Button::new("▶"))
+                .add_enabled(self.navigation_target(1).is_some(), egui::Button::new("▶"))
                 .on_hover_text("下一张（→）")
                 .clicked()
             {
@@ -1622,23 +2117,41 @@ impl App {
                         "保留各自对准的位置，按相同比例缩放和移动；取消后可分别对准主体",
                     );
                 } else if ui
-                    .button(if self.zoom { "100%" } else { "适配" })
-                    .on_hover_text("适配 / 100%（F）")
+                    .add_enabled(
+                        !self.visible.is_empty(),
+                        egui::Button::new(if self.zoom { "适配" } else { "100%" }),
+                    )
+                    .on_hover_text(if self.zoom {
+                        "返回适配窗口（F）"
+                    } else {
+                        "按原始像素显示（F）"
+                    })
                     .clicked()
                 {
                     self.set_zoom(!self.zoom);
                 }
             }
-            ui.separator();
             control_group(ui, 200., |ui| {
                 ui.label("曝光");
                 let baseline = self.photos[self.current].exposure_base;
                 let available = baseline.is_some() && enabled && self.exposure_preview.is_some();
+                let unavailable = baseline.is_none()
+                    && self.photos[self.current].loaded
+                    && !self.develop_pending(self.current);
+                let disabled_hint = if unavailable {
+                    "未收到有效曝光参数。请检查 Lightroom 中的自动曝光和处理版本，再从选片插件重新打开。"
+                } else if self.exposure_preview.is_none() {
+                    "当前没有可用的 GPU 曝光预览"
+                } else if baseline.is_none() {
+                    "正在读取曝光参数"
+                } else {
+                    "请先完成当前操作并选中照片"
+                };
                 for (label, thirds) in [("−1", -3), ("−⅓", -1), ("+⅓", 1), ("+1", 3)] {
                     if ui
                         .add_enabled(available, egui::Button::new(label).small())
-                        .on_hover_text("曝光快调；JPEG 为近似预览，写回 LR 请同步选片会话")
-                        .on_disabled_hover_text("等待有效曝光参数或 GPU 预览")
+                        .on_hover_text("曝光快调同时用于快速预览和 RAW 显影。写回 LR 请同步选片会话。")
+                        .on_disabled_hover_text(disabled_hint)
                         .clicked()
                     {
                         self.adjust_exposure(thirds);
@@ -1655,9 +2168,8 @@ impl App {
                     ui.monospace(format!("{:+.2}", e as f64 / 1_000_000.))
                         .on_hover_text("曝光值（EV）");
                 } else {
-                    ui.weak("等待参数").on_hover_text(
-                        "等待 LR 的有效曝光参数；旧处理版本或未解析的自动曝光可能不可用",
-                    );
+                    ui.weak(if unavailable { "不可用" } else { "等待参数" })
+                        .on_hover_text(disabled_hint);
                 }
             });
         });
@@ -1675,7 +2187,9 @@ impl App {
         painter.rect_filled(
             rect,
             5.,
-            if i == self.current || self.folder_editor.photos.contains(&i) {
+            if self.folder_editor.photos.contains(&i)
+                || (i == self.current && self.folder_editor.photos.is_empty())
+            {
                 crate::appearance::palette(ui.ctx()).selected
             } else {
                 crate::appearance::palette(ui.ctx()).rail
@@ -1728,6 +2242,21 @@ impl App {
                 Stroke::new(2., RED),
             );
         }
+        if self.pending_deletions.contains(&i) {
+            let text = painter.layout_no_wrap(
+                "待删除".into(),
+                egui::FontId::proportional(11.),
+                Color32::WHITE,
+            );
+            let size = text.size() + Vec2::new(8., 2.);
+            let pos = Pos2::new(image_rect.max.x - size.x, image_rect.min.y);
+            painter.rect_filled(
+                Rect::from_min_size(pos, size),
+                3.,
+                Color32::from_rgb(138, 46, 49),
+            );
+            painter.galley(pos + Vec2::new(4., 1.), text, Color32::WHITE);
+        }
         let photo = &self.photos[i];
         let flag = match photo.values.flag.as_deref() {
             Some("pick") => "P ",
@@ -1763,13 +2292,18 @@ impl App {
                 .file_name()
                 .unwrap_or_default()
                 .to_string_lossy();
-            painter.text(
-                Pos2::new(rect.min.x + 5., rect.max.y - 20.),
-                egui::Align2::LEFT_TOP,
-                name,
+            let color = crate::appearance::palette(ui.ctx()).text;
+            let mut layout = egui::text::LayoutJob::simple_singleline(
+                name.into_owned(),
                 egui::FontId::proportional(12.),
-                crate::appearance::palette(ui.ctx()).text,
+                color,
             );
+            layout.wrap = egui::text::TextWrapping::truncate_at_width((rect.width() - 10.).max(1.));
+            let text = painter.layout_job(layout);
+            painter.galley(Pos2::new(rect.min.x + 5., rect.max.y - 20.), text, color);
+            response
+                .clone()
+                .on_hover_text(self.paths[i].display().to_string());
         }
         if response.clicked() {
             self.folder_editor
@@ -1874,15 +2408,21 @@ impl App {
             .min((ui.available_width() - 64.).max(40.));
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = 4.;
-            if ui
-                .add_sized([24., height], egui::Button::new("◀").frame(false))
-                .clicked()
-            {
-                self.next(-4);
-            }
-            let count = ((ui.available_width() - 28.) / (width + 4.))
+            let count = ((ui.available_width() - 56.) / (width + 4.))
                 .floor()
                 .max(1.) as usize;
+            if ui
+                .add_enabled(
+                    self.navigation_target(-(count as isize)).is_some(),
+                    egui::Button::new("◀")
+                        .min_size(Vec2::new(24., height))
+                        .frame(false),
+                )
+                .on_hover_text("上一页缩略图")
+                .clicked()
+            {
+                self.next(-(count as isize));
+            }
             let position = self
                 .visible
                 .iter()
@@ -1896,10 +2436,16 @@ impl App {
                 self.cell(ui, i, Vec2::new(width, height), true);
             }
             if ui
-                .add_sized([24., height], egui::Button::new("▶").frame(false))
+                .add_enabled(
+                    self.navigation_target(count as isize).is_some(),
+                    egui::Button::new("▶")
+                        .min_size(Vec2::new(24., height))
+                        .frame(false),
+                )
+                .on_hover_text("下一页缩略图")
                 .clicked()
             {
-                self.next(4);
+                self.next(count as isize);
             }
         });
     }
@@ -1914,14 +2460,22 @@ impl App {
         }
     }
     fn native_size(&self, i: usize) -> Option<Vec2> {
+        if let Some(size) = self.raw_full_size(i) {
+            return Some(size);
+        }
         self.full
             .items
             .get(&i)
-            .map(|t| t.handle.size_vec2())
+            .map(|t| {
+                t.packed_source.map_or_else(
+                    || t.handle.size_vec2(),
+                    |s| Vec2::new(s[0] as f32, s[1] as f32),
+                )
+            })
             .or(self.photos[i].full_size)
     }
     fn source_size(&self, i: usize, zoomed: bool) -> Option<Vec2> {
-        if zoomed {
+        if zoomed || self.raw_full_size(i).is_some() {
             // At 100%, actual decoded pixels remain authoritative.
             return self.native_size(i);
         }
@@ -1940,6 +2494,13 @@ impl App {
             .geometry(size, self.photos[i].orientation())
             .rect
             .size()
+    }
+    fn toggle_crop_request(&mut self) {
+        if self.crop_requested {
+            self.crop_requested = false;
+        } else {
+            self.begin_crop();
+        }
     }
     fn begin_crop(&mut self) {
         self.pending_focus = None;
@@ -1983,12 +2544,19 @@ impl App {
         if self.visible.is_empty() || self.moving(self.current) {
             return;
         }
+        self.crop_requested = false;
         self.raw_windows.open(
             self.paths[self.current].clone(),
             self.current,
             self.session.as_ref().and_then(|s| s.raw_settings_source()),
+            self.photos[self.current].catalog_exposure(),
             ctx,
         );
+        if self.raw_windows.busy() {
+            self.raw_candidate = Some(self.current);
+            self.raw_device_started = true;
+            self.raw_prewarmed = true;
+        }
     }
     fn receive_raw(&mut self) {
         for event in self.raw_windows.poll() {
@@ -1996,6 +2564,8 @@ impl App {
                 crate::raw_window::Event::Saved(path, saved) => {
                     let (values, updates) = *saved;
                     if let Some(index) = self.paths.iter().position(|p| p == &path) {
+                        #[cfg(any(windows, target_os = "macos"))]
+                        self.scenes.invalidate(index);
                         self.photos[index].apply_raw_saved(values, updates);
                         self.pool.retry_metadata(index);
                         self.filter_dirty = true;
@@ -2027,16 +2597,25 @@ impl App {
         let mut editor = self.crop_editor.take().unwrap();
         let mut action = Action::None;
         egui::TopBottomPanel::top("crop-title").show(ctx, |ui| {
-            ui.horizontal_wrapped(|ui| {
+            ui.horizontal(|ui| {
                 crate::appearance::control(ui);
                 ui.strong("裁切照片");
-                ui.label(
-                    self.paths[self.current]
-                        .file_name()
-                        .unwrap_or_default()
-                        .to_string_lossy(),
+                let path = &self.paths[self.current];
+                let name = path.file_name().unwrap_or_default().to_string_lossy();
+                ui.allocate_ui_with_layout(
+                    Vec2::new((ui.available_width() * 0.48).max(40.), 22.),
+                    egui::Layout::left_to_right(egui::Align::Center),
+                    |ui| {
+                        ui.add(egui::Label::new(name).truncate())
+                            .on_hover_text(path.display().to_string());
+                    },
                 );
-                ui.weak("应用后保存到 XMP，可随时重新裁切");
+                ui.add(
+                    egui::Label::new(
+                        egui::RichText::new("应用后保存到 XMP，可随时重新裁切").weak(),
+                    )
+                    .truncate(),
+                );
             });
             if let Some(e) = &self.error {
                 ui.colored_label(RED, e);
@@ -2045,9 +2624,7 @@ impl App {
         egui::SidePanel::right("crop-controls")
             .exact_width(280.)
             .show(ctx, |ui| {
-                egui::ScrollArea::vertical().show(ui, |ui| {
-                    action = editor.controls(ui);
-                });
+                action = editor.controls(ui);
             });
         egui::CentralPanel::default()
             .frame(
@@ -2080,12 +2657,14 @@ impl App {
                     let backdrop = Rect::from_center_size(area.center(), bounds * scale);
                     let uv = g.uvs(editor.size, editor.orientation);
                     let painter = ui.painter_at(area);
-                    if let Some(preview) = &self.exposure_preview {
-                        let delta = self.preview_for(self.current).map_or(0., |(_, d)| d);
-                        preview.paint(&painter, area, backdrop, t.id(), uv, delta);
-                    } else {
-                        paint_uv(&painter, &t, backdrop, uv);
-                    }
+                    paint_preview(
+                        &painter,
+                        &t,
+                        area,
+                        backdrop,
+                        uv,
+                        self.preview_for(self.current, false),
+                    );
                     editor.overlay(ui, &response, rect);
                 }
             });
@@ -2109,8 +2688,19 @@ impl App {
         }
         if self.grid {
             self.pending_focus = None;
-            let cols = 6;
-            let width = (ui.available_width() / cols as f32 - 4.).max(32.);
+            let gap = ui.spacing().item_spacing;
+            // Reserve the scrollbar gutter, account for all inter-cell gaps
+            // and avoid six narrow, nearly empty columns beside a sidebar.
+            let available = (ui.available_width() - 14.).max(1.);
+            let cols = ((available + gap.x) / (144. + gap.x)).floor().max(1.) as usize;
+            let width = ((available + gap.x) / cols as f32 - gap.x)
+                .floor()
+                .min(232.);
+            let height = (width * 0.76 + 52.).clamp(124., 230.);
+            if self.grid_columns != cols {
+                self.grid_columns = cols;
+                self.grid_scroll = true;
+            }
             let mut area = egui::ScrollArea::vertical().id_salt("grid");
             if self.grid_scroll {
                 let position = self
@@ -2118,15 +2708,15 @@ impl App {
                     .iter()
                     .position(|i| *i == self.current)
                     .unwrap_or(0);
-                area = area.vertical_scroll_offset((position / cols) as f32 * 224.);
+                area = area.vertical_scroll_offset((position / cols) as f32 * (height + gap.y));
                 self.grid_scroll = false;
             }
-            area.show_rows(ui, 220., self.visible.len().div_ceil(cols), |ui, rows| {
+            area.show_rows(ui, height, self.visible.len().div_ceil(cols), |ui, rows| {
                 for row in rows {
                     ui.horizontal(|ui| {
                         for position in row * cols..((row + 1) * cols).min(self.visible.len()) {
                             let i = self.visible[position];
-                            self.cell(ui, i, Vec2::new(width, 220.), false);
+                            self.cell(ui, i, Vec2::new(width, height), false);
                         }
                     });
                 }
@@ -2144,7 +2734,7 @@ impl App {
         let painter = ui.painter_at(rect);
         painter.rect_filled(rect, 0., crate::appearance::palette(ctx).canvas);
         let full = self.full.get(self.current);
-        let actual_full = full.is_some();
+        let actual_full = full.is_some() || self.raw_full_size(self.current).is_some();
         let native = self.source_size(self.current, self.zoom);
         let texture = full
             .or_else(|| self.fit.get(self.current))
@@ -2170,7 +2760,7 @@ impl App {
                 self.pan * shown,
                 ctx.pixels_per_point(),
                 native,
-                self.preview_for(self.current),
+                self.preview_for(self.current, self.zoom),
                 self.photos[self.current].values.crop,
             );
             self.focus_overlay.paint(
@@ -2203,12 +2793,13 @@ impl App {
                 && actual_full
                 && let Some(start) = self.zoom_started.take()
             {
+                let extent = native.unwrap_or_else(|| t.size_vec2());
                 log::info!(
                     "100% ready image={} latency_ms={:.1} texture={}x{}",
                     self.current,
                     start.elapsed().as_secs_f64() * 1000.,
-                    t.size()[0],
-                    t.size()[1]
+                    extent.x,
+                    extent.y
                 );
             }
         } else if let Some(e) = self.photos[self.current]
@@ -2268,6 +2859,79 @@ impl App {
             );
         }
     }
+    /// Native regression on two disposable RAW copies. Exercise the same save,
+    /// paint, zoom and comparison paths as the production controls.
+    #[cfg(any(windows, target_os = "macos"))]
+    fn cull_raw_smoke(&mut self, ctx: &egui::Context) {
+        let s = self.smoke.as_ref().unwrap();
+        let step = s.step;
+        let dir = s.dir.clone();
+        ctx.request_repaint_after(std::time::Duration::from_millis(30));
+        if self.started.elapsed().as_secs() > 45 || self.error.is_some() {
+            std::fs::write(
+                dir.join("result.txt"),
+                format!("failed step={step} error={:?}", self.error),
+            )
+            .unwrap();
+            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+            return;
+        }
+        if s.waiting || !self.first_draw || self.photos[0].exposure_base.is_none() {
+            return;
+        }
+        if !s.prepared {
+            match step {
+                0 => (),
+                1 => self.adjust_exposure(3),
+                2 => self.adjust_exposure(-3),
+                3 => self.adjust_exposure(3),
+                4 => self.set_zoom(true),
+                5 => {
+                    self.set_zoom(false);
+                    self.enter_compare();
+                }
+                6 => self.settings.disable_cull_raw = true,
+                _ => {
+                    let ev = self.photos[0].values.exposure.unwrap();
+                    let saved = fastcull::xmp::read(&self.paths[0]).unwrap();
+                    assert_eq!(saved.exposure, Some(ev));
+                    assert!(self.scenes.get(0).is_none() && self.scenes.get(1).is_none());
+                    std::fs::write(dir.join("result.txt"), format!("ok ev={ev} frames={step}"))
+                        .unwrap();
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                    return;
+                }
+            }
+            self.smoke.as_mut().unwrap().prepared = true;
+            ctx.request_repaint();
+            return;
+        }
+        if step == 0 && !self.fit.items.contains_key(&0) {
+            return;
+        }
+        if (1..=5).contains(&step) {
+            let Some(scene) = self.scenes.get(0) else {
+                return;
+            };
+            if step == 5 && self.scenes.get(1).is_none() {
+                return;
+            }
+            let expected =
+                self.photos[0].exposure_base.unwrap() + if step == 2 { 0 } else { 1_000_000 };
+            let draw = self.preview_for(0, self.zoom).unwrap();
+            assert!(draw.linear.is_some() && scene.texture.ready_for_display());
+            assert_eq!(
+                draw.display.settings.exposure,
+                (f64::from(expected) / 1e6) as f32
+            );
+        }
+        if step == 0 {
+            assert!(self.scenes.get(0).is_none());
+        }
+        self.smoke.as_mut().unwrap().waiting = true;
+        ctx.send_viewport_cmd(egui::ViewportCommand::Screenshot(Default::default()));
+        ctx.request_repaint();
+    }
     fn smoke(&mut self, ctx: &egui::Context) {
         let events = ctx.input(|i| i.events.clone());
         for ev in events {
@@ -2288,6 +2952,45 @@ impl App {
         let Some(s) = &self.smoke else {
             return;
         };
+        #[cfg(any(windows, target_os = "macos"))]
+        if std::env::var_os("FASTCULL_CULL_NEXT_SMOKE").is_some() {
+            // Record the next frame after a completed speculative decode.
+            // No screenshot encoding or forced GPU readback in the timing.
+            ctx.request_repaint_after(std::time::Duration::from_millis(20));
+            if self.started.elapsed().as_secs() > 20 || self.error.is_some() {
+                std::fs::write(
+                    s.dir.join("result.txt"),
+                    format!("failed step={} error={:?}", s.step, self.error),
+                )
+                .unwrap();
+                ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+            } else if s.step == 0 && self.scenes.neighbor_ready(1) {
+                assert!(self.scenes.get(0).is_some() && self.scenes.get(1).is_none());
+                let s = self.smoke.as_mut().unwrap();
+                s.step = 1;
+                s.last = Instant::now();
+                self.navigate_to(1);
+                ctx.request_repaint();
+            } else if s.step == 1
+                && self.current == 1
+                && let Some(scene) = self.scenes.get(1)
+            {
+                assert!(scene.full && scene.texture.ready_for_display());
+                std::fs::write(
+                    s.dir.join("result.txt"),
+                    format!("ok next_ms={:.3}", s.last.elapsed().as_secs_f64() * 1000.),
+                )
+                .unwrap();
+                self.smoke.as_mut().unwrap().step = 2;
+                ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+            }
+            return;
+        }
+        #[cfg(any(windows, target_os = "macos"))]
+        if std::env::var_os("FASTCULL_CULL_RAW_SMOKE").is_some() {
+            self.cull_raw_smoke(ctx);
+            return;
+        }
         if std::env::var_os("FASTCULL_SETTINGS_SMOKE").is_some() {
             let step = s.step;
             if step >= 5 {
@@ -2486,7 +3189,7 @@ impl App {
         if s.waiting
             || s.last.elapsed().as_millis() < 500
             || !(if self.zoom {
-                self.full.items.contains_key(&self.current)
+                self.has_detail(self.current)
             } else {
                 self.fit.items.contains_key(&self.current)
                     || self.full.items.contains_key(&self.current)
@@ -2510,7 +3213,7 @@ impl App {
             let ready = self.compare.as_ref().is_none_or(|c| {
                 c.indices.iter().enumerate().all(|(side, i)| {
                     if c.views[side].zoom > 0. {
-                        self.full.items.contains_key(i)
+                        self.has_detail(*i)
                     } else {
                         self.fit.items.contains_key(i) || self.full.items.contains_key(i)
                     }
@@ -2597,7 +3300,14 @@ impl App {
                 ),
             );
             if features {
-                self.finish_close(ctx, self.session.is_some());
+                self.finish_close(
+                    ctx,
+                    if self.session.is_some() {
+                        CloseChoice::Sync
+                    } else {
+                        CloseChoice::Direct
+                    },
+                );
             } else {
                 ctx.send_viewport_cmd(egui::ViewportCommand::Close);
             }
@@ -2652,14 +3362,15 @@ impl App {
                 5 if features => {
                     self.zoom = false;
                     self.compare = None;
+                    // Stress navigation ends on the first image in the grid.
+                    // Continue on the rated photo, distinct from reference A.
+                    self.grid = false;
+                    self.go(self.paths.len() - 1);
                 }
                 6 if features => {
-                    let p = &self.photos[self.current];
-                    let target = p.exposure_base.expect("feature smoke needs baseline") + 1_000_000;
-                    self.save(Updates {
-                        exposure: Some(target),
-                        ..Default::default()
-                    });
+                    // The legacy LR pipe has no develop mailbox. Exercise the
+                    // same guarded operation as the +1 button, including no-op.
+                    self.adjust_exposure(3);
                 }
                 7 if features => {
                     let current = self.current;
@@ -2905,17 +3616,36 @@ fn control_group(ui: &mut egui::Ui, width: f32, controls: impl FnOnce(&mut egui:
     );
 }
 pub(crate) fn rating_control(ui: &mut egui::Ui, rating: &mut u8, enabled: bool) -> bool {
-    let before = *rating;
+    if let Some(new) = rating_buttons(ui, Some(*rating), enabled, true)
+        && new != *rating
+    {
+        *rating = new;
+        return true;
+    }
+    false
+}
+fn rating_buttons(
+    ui: &mut egui::Ui,
+    rating: Option<u8>,
+    enabled: bool,
+    toggle: bool,
+) -> Option<u8> {
+    let mut requested = None;
     for r in 1..=5 {
         if ui
             .add_enabled(
                 enabled,
-                egui::Button::new(if r <= *rating { "★" } else { "☆" }).frame(false),
+                egui::Button::new(if rating.is_some_and(|value| r <= value) {
+                    "★"
+                } else {
+                    "☆"
+                })
+                .frame(false),
             )
-            .on_hover_text(format!("{r} 星（{r}），再次点击清星"))
+            .on_hover_text(format!("设为 {r} 星（{r}）"))
             .clicked()
         {
-            *rating = if r == *rating { 0 } else { r };
+            requested = Some(if toggle && rating == Some(r) { 0 } else { r });
         }
     }
     if ui
@@ -2923,53 +3653,71 @@ pub(crate) fn rating_control(ui: &mut egui::Ui, rating: &mut u8, enabled: bool) 
         .on_hover_text("清除星级（0）")
         .clicked()
     {
-        *rating = 0;
+        requested = Some(0);
     }
-    *rating != before
+    requested
 }
 #[derive(Clone, Copy)]
 enum CloseChoice {
     Sync,
     Direct,
+    Recycle,
     Cancel,
 }
-fn close_confirmation(
+fn close_confirmation<'a>(
     ctx: &egui::Context,
     session: bool,
     organizing: bool,
+    pending_files: impl ExactSizeIterator<Item = &'a PathBuf>,
     error: Option<&str>,
 ) -> Option<CloseChoice> {
     let mut choice = None;
-    egui::Modal::new(egui::Id::new("close-confirmation"))
+    let pending = pending_files.len();
+    let modal = egui::Modal::new(egui::Id::new("close-confirmation"))
         .frame(egui::Frame::popup(&ctx.style()).inner_margin(22.))
         .show(ctx, |ui| {
             ui.set_width(440_f32.min((ctx.content_rect().width() - 88.).max(240.)));
             ui.spacing_mut().item_spacing = Vec2::new(12., 10.);
             ui.label(egui::RichText::new("关闭选片器").size(24.).strong());
             ui.add_space(4.);
-            ui.label(egui::RichText::new(if !session {
+            if pending > 0 {
+                ui.label(egui::RichText::new(format!("退出时删除 {pending} 张已标记照片？")).size(18.));
+                ui.label("照片和独有的 XMP／ACR 旁车会移到系统回收站。");
+                for path in pending_files.take(5) {
+                    if let Some(name) = path.file_name() {
+                        ui.add(egui::Label::new(name.to_string_lossy()).truncate())
+                            .on_hover_text(path.display().to_string());
+                    }
+                }
+                if pending > 5 {
+                    ui.weak(format!("另有 {} 张", pending - 5));
+                }
+            } else {
+                ui.label(egui::RichText::new(if !session {
                 "星级、旗标、颜色、曝光、裁切与旋转已保存到照片元数据。"
             } else if organizing {
                 "是否同步本次修改及文件整理计划到 Lightroom？"
             } else { "退出后自动同步本次全部修改到 Lightroom。" }).size(18.));
-            ui.label(
+                ui.label(
                 egui::RichText::new(if !session { "关闭后修改仍会保留。\n在其他软件中查看时，请刷新或重新读取照片元数据。" }
                     else if organizing { "同步星级、旗标、颜色、曝光、裁切与旋转，并建立待整理分组。\n实际移动请在 LR 文件夹面板完成，保留原照片记录。" }
                     else { "包含星级、旗标、颜色、曝光、裁切与旋转。\n只同步本次修改的字段，保留其他 LR 显影设置。" })
                     .size(14.)
                     .color(crate::appearance::palette(ctx).muted),
-            );
+                );
+            }
             ui.add_space(10.);
             ui.horizontal_wrapped(|ui| {
                 for (text, action, width, enabled) in [
-                    (if organizing { "同步并整理后关闭" } else { "同步全部并关闭" }, CloseChoice::Sync, 176., session),
-                    (if session { "仅关闭，稍后同步" } else { "直接关闭" }, CloseChoice::Direct, 152., true),
+                    ("删除并关闭", CloseChoice::Recycle, 136., pending > 0),
+                    (if organizing { "同步并整理后关闭" } else { "同步全部并关闭" }, CloseChoice::Sync, 176., session && pending == 0),
+                    (if pending > 0 { "保留照片并关闭" } else if session { "仅关闭，稍后同步" } else { "直接关闭" }, CloseChoice::Direct, 152., true),
                     ("取消", CloseChoice::Cancel, 88., true),
                 ] {
-                    if matches!(action, CloseChoice::Sync) && !session { continue; }
+                    if !enabled { continue; }
                     let button = egui::Button::new(egui::RichText::new(text).size(16.))
                         .min_size(Vec2::new(width, 40.));
-                    if ui.add_enabled(enabled, button).clicked() {
+                    if ui.add(button).clicked() {
                         choice = Some(action);
                     }
                 }
@@ -2978,7 +3726,7 @@ fn close_confirmation(
                 ui.colored_label(RED, egui::RichText::new(e).size(14.));
             }
         });
-    choice
+    choice.or_else(|| modal.should_close().then_some(CloseChoice::Cancel))
 }
 #[cfg(test)]
 fn shortcut(ctx: &egui::Context, key: Key) -> bool {
@@ -2994,12 +3742,21 @@ impl eframe::App for App {
             return;
         };
         let step = smoke.step;
-        let Some(parent) = self
-            .paths
-            .get(if step == 1 { 10 } else { 0 })
-            .and_then(|p| p.parent())
-        else {
+        let Some(source) = self.paths.first().and_then(|p| p.parent()) else {
             return;
+        };
+        let parent = if step == 1 {
+            let Some(target) = self
+                .paths
+                .iter()
+                .filter_map(|p| p.parent())
+                .find(|p| *p != source)
+            else {
+                return;
+            };
+            target
+        } else {
+            source
         };
         let Some(row) = ctx.read_response(egui::Id::new(("folder-row", &parent.to_path_buf())))
         else {
@@ -3036,12 +3793,16 @@ impl eframe::App for App {
         }
     }
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        if self.allow_close {
+            self.settings.updates.on_exit();
+        }
         if let Some(p) = &self.exposure_preview {
             p.destroy();
         }
     }
     fn update(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
         crate::appearance::sync_native_theme(ctx);
+        self.settings.poll(ctx);
         self.folder_editor.drop_cursor = None;
         if ctx.input(|i| i.viewport().close_requested())
             && !self.allow_close
@@ -3049,7 +3810,7 @@ impl eframe::App for App {
             && std::env::var_os("FASTCULL_RAW_EDIT_SMOKE_DIR").is_none()
         {
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
-            self.close_dialog = true;
+            self.close_dialog = self.photo_job.is_none() && self.close_after_moves.is_none();
         }
         self.full.pinned = self.compare.as_ref().map(|c| c.indices[1 - c.active]);
         self.pool.reference(self.full.pinned);
@@ -3065,36 +3826,77 @@ impl eframe::App for App {
         }
         self.receive_moves(ctx);
         self.receive_metadata();
-        self.focus_overlay.shortcut(ctx);
+        self.receive_photo_job(ctx);
         self.receive_develop();
         self.receive_index();
         // Start the session editor while the user is still examining the frame.
         // Its window/device/pipeline initialization is the dominant cold-open
         // cost; the open itself then reuses the same private stdin pipe.
-        let prewarm_eligible = !self.raw_prewarmed
-            && !self.raw_windows.busy()
+        let prewarm_eligible = !self.raw_windows.busy()
+            && !self.settings.disable_cull_raw
+            && self.photo_job.is_none()
+            && self.close_after_moves.is_none()
+            && !self.grid
+            && self.compare.is_none()
+            && self.crop_editor.is_none()
+            && !self.close_dialog
+            && !self.visible.is_empty()
+            && !self.moving(self.current)
             && self
                 .photos
                 .get(self.current)
-                .is_some_and(|photo| photo.loaded)
+                .is_some_and(|photo| photo.loaded && photo.metadata_error.is_none())
             && self
                 .paths
                 .get(self.current)
                 .is_some_and(|path| crate::raw_editor::supported(path));
-        if prewarm_eligible {
-            let delay = std::env::var("FASTCULL_RAW_PREWARM_DELAY_MS")
-                .ok()
-                .and_then(|value| value.parse::<u64>().ok())
-                .unwrap_or(800);
-            let started = *self.raw_prewarm_at.get_or_insert_with(Instant::now);
-            if started.elapsed() >= std::time::Duration::from_millis(delay) {
-                self.raw_prewarmed = true;
-                self.raw_windows.prewarm();
-            } else {
-                ctx.request_repaint_after(std::time::Duration::from_millis(100));
+        let candidate = if self.raw_windows.busy() {
+            // Closed editors release their buffers. Don't immediately run a
+            // second speculative decode for the same photo after a save.
+            self.raw_candidate
+        } else {
+            prewarm_eligible.then_some(self.current)
+        };
+        if candidate != self.raw_candidate {
+            if self.raw_prewarmed {
+                self.raw_windows.release_prime();
             }
-        } else if !self.raw_prewarmed && !self.raw_windows.busy() {
+            self.raw_prewarmed = false;
             self.raw_prewarm_at = None;
+            self.raw_candidate = candidate;
+        }
+        if prewarm_eligible && !self.raw_prewarmed {
+            let override_ms = std::env::var("FASTCULL_RAW_PREWARM_DELAY_MS")
+                .ok()
+                .and_then(|value| value.parse::<u64>().ok());
+            let delay = override_ms.unwrap_or(500);
+            let started = *self.raw_prewarm_at.get_or_insert_with(Instant::now);
+            let elapsed = started.elapsed();
+            if elapsed >= std::time::Duration::from_millis(delay) {
+                self.raw_device_started = true;
+                self.raw_prewarmed = true;
+                // The culler is already developing this photo on its own GPU.
+                // Only prewarm the editor device, never a second full scene.
+                self.raw_windows.prewarm(None);
+            } else {
+                // Start just the hidden window, device and shaders once per
+                // session. No image is read until the selection settles.
+                if !self.raw_device_started
+                    && override_ms.is_none()
+                    && elapsed >= std::time::Duration::from_millis(100)
+                {
+                    self.raw_device_started = true;
+                    self.raw_windows.prewarm(None);
+                }
+                let next = if !self.raw_device_started && override_ms.is_none() {
+                    100
+                } else {
+                    delay
+                };
+                ctx.request_repaint_after(
+                    std::time::Duration::from_millis(next).saturating_sub(elapsed),
+                );
+            }
         }
         if std::env::var_os("FASTCULL_RAW_EDIT_SMOKE_DIR").is_some()
             && !self.raw_smoke_started
@@ -3116,6 +3918,8 @@ impl eframe::App for App {
         let raw_busy = self.raw_windows.busy();
         self.raw_parent_lock.update(frame, raw_busy);
         if raw_busy {
+            #[cfg(any(windows, target_os = "macos"))]
+            self.update_scenes(ctx);
             self.close_dialog = false;
             ctx.input_mut(|i| i.events.clear());
             if ctx.input(|i| i.viewport().close_requested()) {
@@ -3132,9 +3936,21 @@ impl eframe::App for App {
         if self.filter_dirty {
             self.refilter();
         }
+        if !self.grid
+            && !self.close_dialog
+            && self.photo_job.is_none()
+            && self.close_after_moves.is_none()
+            && !egui::Popup::is_any_open(ctx)
+            && !self.folder_editor.editing(ctx)
+            && !self.filter_editor.editing(ctx)
+        {
+            self.focus_overlay.shortcut(ctx);
+        }
         self.keyboard(ctx);
         self.receive(ctx);
-        if self.crop_requested {
+        #[cfg(any(windows, target_os = "macos"))]
+        self.update_scenes(ctx);
+        if self.crop_requested && !self.close_dialog && self.photo_job.is_none() {
             self.begin_crop();
         }
         if self.crop_editor.is_some() {
@@ -3187,12 +4003,16 @@ impl eframe::App for App {
                 if ui
                     .add_enabled_ui(crop_enabled, |ui| {
                         navigation_button(ui, "裁切", self.crop_requested, NavigationIcon::Crop)
-                            .on_hover_text("裁切 · T\n自由裁切、锁定比例与旋转")
+                            .on_hover_text(if self.crop_requested {
+                                "取消准备裁切 · Esc 或 T"
+                            } else {
+                                "裁切 · T\n自由裁切、锁定比例与旋转"
+                            })
                     })
                     .inner
                     .clicked()
                 {
-                    self.begin_crop();
+                    self.toggle_crop_request();
                 }
                 if self.filters.active() {
                     ui.add_space(8.);
@@ -3217,15 +4037,20 @@ impl eframe::App for App {
                     let id = egui::Id::new("culling-settings");
                     let response = navigation_button(
                         ui,
-                        "设置",
+                        self.settings.updates.badge().unwrap_or("设置"),
                         egui::Popup::is_id_open(ctx, id),
                         NavigationIcon::Settings,
                     )
-                    .on_hover_text("外观与放大浏览设置");
+                    .on_hover_text("设置 · 外观、放大浏览与软件更新");
                     egui::Popup::menu(&response)
                         .id(id)
+                        .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
                         .align(egui::RectAlign::RIGHT_END)
-                        .show(|ui| self.settings.menu(ui));
+                        .show(|ui| {
+                            egui::ScrollArea::vertical()
+                                .max_height(ctx.content_rect().height() - 24.)
+                                .show(ui, |ui| self.settings.menu(ui));
+                        });
                 });
             });
         egui::TopBottomPanel::top("hud")
@@ -3245,18 +4070,38 @@ impl eframe::App for App {
                                     .size(12.),
                             );
                         });
-                        ui.label(
-                            egui::RichText::new(format!(
-                                "{} / {} 张  ·  全部 {} 张",
-                                self.visible
-                                    .iter()
-                                    .position(|i| *i == self.current)
-                                    .map_or(0, |i| i + 1),
-                                self.visible.len(),
-                                self.paths.len()
-                            ))
-                            .size(12.)
-                            .color(crate::appearance::palette(ctx).muted),
+                        let position = self
+                            .visible
+                            .iter()
+                            .position(|i| *i == self.current)
+                            .map_or(0, |i| i + 1);
+                        let mut summary = format!(
+                            "{position} / {} 张  ·  全部 {} 张",
+                            self.visible.len(),
+                            self.paths.len()
+                        );
+                        if self.folder_editor.photos.len() > 1 {
+                            let selected = self
+                                .folder_editor
+                                .visible_selection(self.current, &self.visible)
+                                .len();
+                            if selected > 1 {
+                                summary.push_str(&format!("  ·  已选 {selected} 张"));
+                            }
+                        }
+                        if !self.pending_deletions.is_empty() {
+                            summary.push_str(&format!(
+                                "  ·  待删除 {} 张",
+                                self.pending_deletions.len()
+                            ));
+                        }
+                        ui.add(
+                            egui::Label::new(
+                                egui::RichText::new(summary)
+                                    .size(12.)
+                                    .color(crate::appearance::palette(ctx).muted),
+                            )
+                            .truncate(),
                         );
                     });
                     ui.add_space(12.);
@@ -3282,6 +4127,12 @@ impl eframe::App for App {
                                 if let Some(info) = &self.photos[self.current].info {
                                     let capture = &info.capture;
                                     let mut details = Vec::new();
+                                    #[cfg(any(windows, target_os = "macos"))]
+                                    if let Some(status) =
+                                        self.scenes.status(self.current, self.zoom)
+                                    {
+                                        details.push(status.to_owned());
+                                    }
                                     if let Some(iso) = capture.iso {
                                         details.push(format!("ISO {iso}"));
                                     }
@@ -3346,10 +4197,15 @@ impl eframe::App for App {
                 if let Some(e) = &self.error {
                     ui.colored_label(RED, e);
                 }
-                if self.close_after_moves {
-                    ui.label("正在完成移动，完成后自动关闭选片器");
+                if self.crop_requested && self.develop_pending(self.current) {
+                    ui.weak("正在等待 Lightroom 裁切和旋转信息，按 Esc 取消");
                 }
-                if let Some(e) = &self.photos[self.current].metadata_error {
+                if !self.photo_status.is_empty() {
+                    ui.label(&self.photo_status);
+                }
+                if !self.visible.is_empty()
+                    && let Some(e) = &self.photos[self.current].metadata_error
+                {
                     ui.colored_label(
                         RED,
                         format!(
@@ -3378,6 +4234,9 @@ impl eframe::App for App {
                 .paths
                 .iter()
                 .zip(&self.photos)
+                .enumerate()
+                .filter(|(i, _)| !self.folder_editor.is_removed(*i))
+                .map(|(_, row)| row)
                 .map(|(path, p)| fastcull::filtering::Row {
                     path,
                     values: &p.values,
@@ -3449,18 +4308,17 @@ impl eframe::App for App {
             self.filter_dirty = true;
         }
         self.submit_moves();
-        if self.close_dialog {
-            match close_confirmation(
+        self.photo_dialogs(ctx);
+        if self.close_dialog
+            && let Some(choice) = close_confirmation(
                 ctx,
                 self.session.is_some(),
                 !self.folder_editor.plan.moves.is_empty(),
+                self.pending_deletions.iter().map(|&i| &self.paths[i]),
                 self.error.as_deref(),
-            ) {
-                Some(CloseChoice::Sync) => self.finish_close(ctx, true),
-                Some(CloseChoice::Direct) => self.finish_close(ctx, false),
-                Some(CloseChoice::Cancel) => self.close_dialog = false,
-                None => {}
-            }
+            )
+        {
+            self.finish_close(ctx, choice);
         }
         // Foreground first; small preview work for visible cells; full prefetch only while loupe is active.
         if !self.grid && !self.visible.is_empty() {
@@ -3474,13 +4332,16 @@ impl eframe::App for App {
             if !self.zoom
                 && self.compare.is_none()
                 && self.fit.items.contains_key(&self.current)
-                && !self.full.items.contains_key(&self.current)
+                && !self.has_detail(self.current)
                 && !self.photos[self.current]
                     .image_errors
                     .contains_key(&Level::Full)
             {
                 let idle = self.navigation_at.elapsed();
-                let delay = std::time::Duration::from_millis(300);
+                let delay = self.pool.warm_delay(
+                    &self.paths[self.current],
+                    self.photos[self.current].info.as_ref(),
+                );
                 if idle >= delay {
                     self.pool.warm_full(self.current);
                 } else {
@@ -3495,7 +4356,8 @@ impl eframe::App for App {
             let offsets: &[isize] = if self.compare.is_some() {
                 &[]
             } else if self.zoom {
-                &[1, -1]
+                self.pool
+                    .loupe_offsets(self.full.items.get(&self.current).map(|t| t.bytes))
             } else {
                 &[1, -1, 2, 3]
             };
@@ -3568,7 +4430,7 @@ fn paint_adjusted(
     pan: Vec2,
     ppp: f32,
     native_size: Option<Vec2>,
-    preview: Option<(Arc<crate::exposure_preview::Preview>, f32)>,
+    preview: Option<PreviewDraw>,
     crop: Option<fastcull::crop::Crop>,
 ) -> Rect {
     let original = native_size.unwrap_or_else(|| t.size_vec2());
@@ -3587,11 +4449,35 @@ fn paint_adjusted(
     let rect = Rect::from_center_size(area.center() + pan, size * scale);
     let source = crop.raw_uvs(original);
     let uvs = fastcull::crop::order(orientation).map(|i| source[i]);
-    paint_uv(painter, t, rect, uvs);
-    if let Some((preview, delta)) = preview {
-        preview.paint(painter, area, rect, t.id(), uvs, delta);
-    }
+    paint_preview(painter, t, area, rect, uvs, preview);
     rect
+}
+fn paint_preview(
+    painter: &egui::Painter,
+    t: &TextureHandle,
+    area: Rect,
+    rect: Rect,
+    uvs: [Pos2; 4],
+    preview: Option<PreviewDraw>,
+) {
+    #[cfg(any(windows, target_os = "macos"))]
+    if let Some(draw) = &preview
+        && let Some(scene) = &draw.linear
+    {
+        draw.renderer
+            .paint_linear(painter, area, rect, scene.clone(), uvs, draw.display);
+        return;
+    }
+    if preview
+        .as_ref()
+        .is_none_or(|draw| draw.display.packed_source.is_none())
+    {
+        paint_uv(painter, t, rect, uvs);
+    }
+    if let Some(draw) = preview {
+        draw.renderer
+            .paint(painter, area, rect, t.id(), uvs, draw.display);
+    }
 }
 pub(crate) fn paint_uv(painter: &egui::Painter, t: &TextureHandle, rect: Rect, uvs: [Pos2; 4]) {
     let mut mesh = egui::Mesh::with_texture(t.id());
@@ -3746,6 +4632,7 @@ fn preload_fonts() {
 // Create the window before filesystem enumeration. The same shell is also the
 // standalone entry point, so a double click does not require command-line input.
 struct Shell {
+    settings: crate::settings::Settings,
     app: Option<App>,
     preview: Option<Arc<crate::exposure_preview::Preview>>,
     pending: Option<(Option<PathBuf>, Vec<PathBuf>)>,
@@ -3818,6 +4705,8 @@ impl eframe::App for Shell {
     fn on_exit(&mut self, gl: Option<&eframe::glow::Context>) {
         if let Some(app) = &mut self.app {
             app.on_exit(gl);
+        } else {
+            self.settings.updates.on_exit();
         }
     }
     fn update(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
@@ -3826,6 +4715,7 @@ impl eframe::App for Shell {
             app.update(ctx, frame);
             return;
         }
+        self.settings.poll(ctx);
         self.focus.update(ctx, frame);
         self.frames += 1;
         if self.frames == 1 {
@@ -3841,9 +4731,11 @@ impl eframe::App for Shell {
                     let mut app = App::from_context(ctx, self.preview.clone(), paths, None);
                     // Loading must not start another foreground-stealing window.
                     std::mem::swap(&mut app.startup_focus, &mut self.focus);
+                    app.settings = std::mem::take(&mut self.settings);
                     app.enable_bridge_moves(ctx, crate::logger::directory().join("moves"));
                     self.app = Some(app);
                     ctx.request_repaint();
+                    return;
                 }
                 Ok(None) => {}
                 Err(e) => self.error = Some(format!("{e:#}")),
@@ -3858,6 +4750,10 @@ impl eframe::App for Shell {
             .show(ctx, |ui| {
                 ui.horizontal(|ui| {
                     ui.strong("FastCull");
+                    let update = ui.button(self.settings.updates.badge().unwrap_or("软件更新"));
+                    egui::Popup::menu(&update)
+                        .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
+                        .show(|ui| self.settings.update_menu(ui));
                     ui.with_layout(
                         egui::Layout::right_to_left(egui::Align::Center),
                         crate::appearance::control,
@@ -3974,6 +4870,7 @@ fn run_shell(request: Option<PathBuf>, paths: Vec<PathBuf>) -> Result<()> {
         Box::new(move |cc| {
             configure(&cc.egui_ctx);
             let mut shell = Shell {
+                settings: crate::settings::Settings::load(),
                 app: None,
                 preview: crate::graphics::exposure_preview(cc),
                 pending,
@@ -4114,12 +5011,20 @@ mod tests {
         }]));
         session.attach_manifest(manifest.clone()).unwrap();
         let ctx = egui::Context::default();
-        let cc = eframe::CreationContext::_new_kittest(ctx);
+        let cc = eframe::CreationContext::_new_kittest(ctx.clone());
         let mut app = App::new_session(&cc, paths, Some(session));
         app.photos[0].full_size = Some(Vec2::new(6000., 4000.));
         app.photos[0].loaded = true;
         app.begin_crop();
         assert!(app.crop_requested && app.crop_editor.is_none());
+        let _ = ctx.run(key_input(&[Key::Escape]), |ctx| app.keyboard(ctx));
+        assert!(!app.crop_requested && !app.close_dialog);
+        app.toggle_crop_request();
+        assert!(app.crop_requested);
+        app.toggle_crop_request();
+        assert!(!app.crop_requested);
+        app.rotate(1);
+        assert_eq!(app.error.as_deref(), Some(ROTATION_PENDING));
         app.photos[0].loaded = false;
         std::fs::write(
             manifest.with_extension("exposure"),
@@ -4138,6 +5043,7 @@ mod tests {
         assert!(app.photos[0].values.crop.is_none());
         app.photos[0].loaded = true;
         app.receive_develop();
+        assert!(app.error.is_none() && app.crop_editor.is_none() && !app.crop_requested);
         let crop = app.photos[0].values.crop.unwrap();
         assert_eq!((crop.left, crop.bottom), (100000, 800000));
         app.begin_crop();
@@ -4400,9 +5306,9 @@ mod tests {
         ctx.memory_mut(|m| m.surrender_focus(egui::Id::new("folder-search")));
         app.folder_editor.stage(&[0], &target);
         app.submit_moves();
-        app.finish_close(&ctx, false);
+        app.finish_close(&ctx, CloseChoice::Direct);
         assert!(!app.allow_close);
-        assert!(app.close_after_moves);
+        assert!(matches!(app.close_after_moves, Some(CloseChoice::Direct)));
         drop(held);
         wait_moves(&mut app, &ctx);
         assert!(app.allow_close);
@@ -4532,6 +5438,72 @@ mod tests {
             "Toolbar takes {height} px and crowds the image"
         );
     }
+    #[test]
+    fn marking_for_deletion_does_not_resize_the_loupe() {
+        let fixture = tempfile::tempdir().unwrap();
+        for size in [
+            Vec2::new(640., 480.),
+            Vec2::new(720., 540.),
+            Vec2::new(1280., 850.),
+        ] {
+            let ctx = egui::Context::default();
+            let cc = eframe::CreationContext::_new_kittest(ctx.clone());
+            let mut app = App::new(&cc, vec![fixture.path().join("photo.ARW")]);
+            app.photos[0].loaded = true;
+            app.photos[0].full_size = Some(Vec2::new(32., 128.));
+            let texture = ctx.load_texture(
+                "portrait-fixture",
+                egui::ColorImage::filled([32, 128], Color32::WHITE),
+                TextureOptions::LINEAR,
+            );
+            let id = texture.id();
+            app.full.insert(0, texture, 0);
+            let mut frame = eframe::Frame::_new_kittest();
+            let mut draw = |app: &mut App, delete_pressed: Option<bool>| {
+                let mut input = egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, size)),
+                    ..Default::default()
+                };
+                if let Some(pressed) = delete_pressed {
+                    input.events.push(egui::Event::Key {
+                        key: Key::Delete,
+                        physical_key: None,
+                        pressed,
+                        repeat: false,
+                        modifiers: egui::Modifiers::NONE,
+                    });
+                }
+                let output = ctx.run(input, |ctx| eframe::App::update(app, ctx, &mut frame));
+                let image = output
+                    .shapes
+                    .iter()
+                    .find_map(|shape| match &shape.shape {
+                        egui::Shape::Mesh(mesh) if mesh.texture_id == id => {
+                            Some(mesh.calc_bounds())
+                        }
+                        _ => None,
+                    })
+                    .expect("portrait is drawn");
+                (app.canvas_size, image)
+            };
+            let _ = draw(&mut app, None);
+            let before = draw(&mut app, None);
+            let marked = draw(&mut app, Some(true));
+            assert_eq!(app.pending_deletions, [0].into());
+            assert_eq!(
+                before, marked,
+                "marking at {size:?} changed the canvas or image"
+            );
+            assert_eq!(before, draw(&mut app, Some(false)));
+            assert_eq!(
+                before,
+                draw(&mut app, Some(true)),
+                "clearing the mark at {size:?}"
+            );
+            assert!(app.pending_deletions.is_empty());
+        }
+    }
+
     #[test]
     fn filmstrip_wheel_respects_hover_drag_dialog_filter_and_comparison() {
         let ctx = egui::Context::default();
@@ -5051,6 +6023,189 @@ mod tests {
         input
     }
     #[test]
+    fn batch_rating_keys_target_only_visible_selected_photos() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths: Vec<_> = (0..4)
+            .map(|i| dir.path().join(format!("{i}.ARW")))
+            .collect();
+        for (i, path) in paths.iter().enumerate() {
+            std::fs::write(path, b"rating fixture").unwrap();
+            xmp::write(
+                path,
+                &Updates {
+                    rating: Some(i as u8 + 1),
+                    flag: (i == 2).then(|| "reject".into()),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        }
+        let ctx = egui::Context::default();
+        let cc = eframe::CreationContext::_new_kittest(ctx.clone());
+        let mut app = App::new(&cc, paths.clone());
+        app.visible = vec![0, 2, 3];
+        app.folder_editor.photos = [0, 1, 2].into();
+        for (key, expected) in [(Key::Num5, 5), (Key::Num0, 0)] {
+            ctx.begin_pass(key_input(&[key]));
+            app.keyboard(&ctx);
+            let _ = ctx.end_pass();
+            assert!(app.photo_job.is_some());
+            let until = Instant::now() + std::time::Duration::from_secs(5);
+            while app.photo_job.is_some() && Instant::now() < until {
+                app.receive_metadata();
+                app.receive_photo_job(&ctx);
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            assert!(app.photo_job.is_none());
+            assert!(app.error.is_none(), "{:?}", app.error);
+            for (path, rating) in paths.iter().zip([expected, 2, expected, 4]) {
+                assert_eq!(xmp::read(path).unwrap().rating, Some(rating));
+            }
+            assert_eq!(
+                xmp::read(&paths[2]).unwrap().flag.as_deref(),
+                Some("reject")
+            );
+            assert_eq!(app.photos[0].values.rating, Some(expected));
+            assert_eq!(app.photos[2].values.rating, Some(expected));
+        }
+    }
+
+    #[test]
+    fn delete_marks_then_recycles_only_at_confirmed_exit() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths: Vec<_> = (0..4)
+            .map(|i| dir.path().join(format!("{i}.ARW")))
+            .collect();
+        for path in &paths {
+            std::fs::write(path, b"delete fixture").unwrap();
+        }
+        let ctx = egui::Context::default();
+        let cc = eframe::CreationContext::_new_kittest(ctx.clone());
+        let mut app = App::new(&cc, paths.clone());
+        app.visible = vec![0, 2, 3];
+        app.folder_editor.photos = [0, 1, 2].into();
+        let key = |app: &mut App, key| {
+            ctx.begin_pass(key_input(&[key]));
+            app.keyboard(&ctx);
+            let _ = ctx.end_pass();
+            ctx.begin_pass(egui::RawInput {
+                events: vec![egui::Event::Key {
+                    key,
+                    physical_key: None,
+                    pressed: false,
+                    repeat: false,
+                    modifiers: egui::Modifiers::NONE,
+                }],
+                ..Default::default()
+            });
+            let _ = ctx.end_pass();
+        };
+        key(&mut app, Key::Delete);
+        assert_eq!(app.pending_deletions, [0, 2].into());
+        assert!(!app.close_dialog);
+        app.folder_editor.photos = [0].into();
+        key(&mut app, Key::Delete);
+        assert_eq!(app.pending_deletions, [2].into());
+        app.visible = vec![0, 3]; // The queued photo can be hidden by filters.
+        key(&mut app, Key::Q);
+        assert!(app.close_dialog);
+        app.finish_close(&ctx, CloseChoice::Cancel);
+        assert_eq!(app.pending_deletions, [2].into());
+        assert!(app.photo_job.is_none());
+        assert!(paths.iter().all(|path| path.exists()));
+        key(&mut app, Key::Q);
+        assert!(app.close_dialog);
+        app.finish_close_with(&ctx, CloseChoice::Recycle, |_, items| {
+            let (tx, rx) = std::sync::mpsc::channel();
+            assert_eq!(items, [(2, paths[2].clone())]);
+            tx.send(crate::photo_jobs::Result::Recycled {
+                removed: vec![2],
+                error: None,
+            })
+            .unwrap();
+            Ok(crate::photo_jobs::Job {
+                title: "recycle fixture".into(),
+                result: rx,
+            })
+        });
+        assert!(!app.allow_close);
+        assert!(app.photo_job.is_some());
+        app.receive_photo_job(&ctx);
+        assert!(app.pending_deletions.is_empty());
+        assert!(app.allow_close);
+    }
+
+    #[test]
+    fn partial_recycle_keeps_failed_photos_marked_and_window_open() {
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = egui::Context::default();
+        let cc = eframe::CreationContext::_new_kittest(ctx.clone());
+        let mut app = App::new(
+            &cc,
+            vec![dir.path().join("one.ARW"), dir.path().join("two.ARW")],
+        );
+        app.pending_deletions = [0, 1].into();
+        app.finish_close_with(&ctx, CloseChoice::Recycle, |_, _| {
+            let (tx, rx) = std::sync::mpsc::channel();
+            tx.send(crate::photo_jobs::Result::Recycled {
+                removed: vec![0],
+                error: Some("回收站拒绝了第二张".into()),
+            })
+            .unwrap();
+            Ok(crate::photo_jobs::Job {
+                title: "recycle fixture".into(),
+                result: rx,
+            })
+        });
+        app.receive_photo_job(&ctx);
+        app.refilter();
+        assert_eq!(app.pending_deletions, [1].into());
+        assert_eq!(app.visible, [1]);
+        assert!(!app.allow_close);
+        assert!(app.error.unwrap().contains("回收站拒绝了第二张"));
+    }
+
+    #[test]
+    fn reject_key_toggles_and_writes_bridge_rating() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("photo.ARW");
+        let ctx = egui::Context::default();
+        let cc = eframe::CreationContext::_new_kittest(ctx.clone());
+        let mut app = App::new(&cc, vec![path.clone()]);
+        app.photos[0].loaded = true;
+        app.photos[0].values.rating = Some(3);
+        xmp::write(
+            &path,
+            &Updates {
+                rating: Some(3),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+        for (pressed, rating, flag) in [
+            (true, -1, "reject"),
+            (true, -1, "reject"),
+            (false, -1, "reject"),
+            (true, 3, ""),
+        ] {
+            let mut input = key_input(&[Key::X]);
+            if let egui::Event::Key { pressed: down, .. } = &mut input.events[0] {
+                *down = pressed;
+            }
+            ctx.begin_pass(input);
+            app.keyboard(&ctx);
+            let _ = ctx.end_pass();
+            assert_eq!(app.photos[0].values.flag.as_deref(), Some(flag));
+            let packet = xmp::packet(&path).unwrap().unwrap();
+            assert!(
+                packet.contains(&format!("xmp:Rating=\"{rating}\"")),
+                "{packet}"
+            );
+            assert_eq!(xmp::read(&path).unwrap().rating, Some(3));
+        }
+    }
+    #[test]
     fn rapid_rating_and_navigation_keep_original_event_order() {
         for (keys, ratings) in [
             ([Key::Num5, Key::ArrowRight], [5, 2]),
@@ -5394,6 +6549,10 @@ mod tests {
         let cc = eframe::CreationContext::_new_kittest(ctx);
         let mut app = App::new(&cc, vec![raw.clone()]);
         app.photos[0].loaded = true;
+        let previous = std::fs::read(raw.with_extension("xmp")).unwrap();
+        app.adjust_exposure(3);
+        assert_eq!(std::fs::read(raw.with_extension("xmp")).unwrap(), previous);
+        assert_eq!(app.photos[0].exposure_delta, 0.);
         app.photos[0].exposure_base = Some(100000);
         app.photos[0].values.exposure = Some(100000);
         for target in [433333, 766667, 1100000] {
@@ -5418,6 +6577,139 @@ mod tests {
                 .unwrap()
                 .contains("crs:Contrast2012=\"23\"")
         );
+    }
+    #[test]
+    fn held_actions_do_not_propagate_to_the_next_photo_but_held_arrows_navigate() {
+        let ctx = egui::Context::default();
+        let mut app = auto_focus_fixture(&ctx);
+        let held = [Key::ArrowRight, Key::F, Key::M, Key::T, Key::Delete, Key::G];
+        // egui computes repeat from the preceding pass's held keys.
+        ctx.begin_pass(key_input(&held));
+        let _ = ctx.end_pass();
+        ctx.begin_pass(key_input(&held));
+        assert!(ctx.input(|i| {
+            i.events
+                .iter()
+                .all(|event| !matches!(event, egui::Event::Key { repeat: false, .. }))
+        }));
+        app.keyboard(&ctx);
+        assert_eq!(app.current, 1);
+        assert!(app.zoom && !app.grid);
+        assert!(
+            app.pending_deletions.is_empty() && app.crop_editor.is_none() && !app.crop_requested
+        );
+        let _ = ctx.end_pass();
+    }
+    #[test]
+    fn mixed_review_shortcuts_keep_the_current_photo_and_selection_in_sync() {
+        let ctx = egui::Context::default();
+        let mut app = auto_focus_fixture(&ctx);
+        let keys = [
+            Key::Home,
+            Key::End,
+            Key::ArrowLeft,
+            Key::ArrowRight,
+            Key::ArrowUp,
+            Key::ArrowDown,
+            Key::PageUp,
+            Key::PageDown,
+            Key::Space,
+            Key::E,
+            Key::Enter,
+            Key::D,
+            Key::G,
+            Key::C,
+            Key::F,
+        ];
+        let mut seed = 0x125a83u32;
+        for round in 0..2048 {
+            app.grid_columns = 1 + round % 6;
+            let mut input = egui::RawInput::default();
+            for _ in 0..4 {
+                seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+                let key = keys[(seed >> 8) as usize % keys.len()];
+                for pressed in [true, false] {
+                    input.events.push(egui::Event::Key {
+                        key,
+                        physical_key: None,
+                        pressed,
+                        repeat: false,
+                        modifiers: egui::Modifiers::NONE,
+                    });
+                }
+            }
+            ctx.begin_pass(input);
+            app.keyboard(&ctx);
+            let _ = ctx.end_pass();
+            assert!(app.visible.contains(&app.current));
+            if let Some(c) = &app.compare {
+                assert!(!app.grid);
+                assert_ne!(c.indices[0], c.indices[1]);
+                assert_eq!(app.current, c.indices[c.active]);
+                assert!(c.indices.iter().all(|i| app.visible.contains(i)));
+            }
+            assert_eq!(
+                app.folder_editor
+                    .visible_selection(app.current, &app.visible),
+                [app.current]
+            );
+            app.toggle_pending_deletion();
+            assert_eq!(app.pending_deletions, BTreeSet::from([app.current]));
+            app.toggle_pending_deletion();
+            assert!(app.pending_deletions.is_empty());
+        }
+    }
+    #[test]
+    fn grid_after_compare_can_navigate_back_to_reference() {
+        let ctx = egui::Context::default();
+        let mut app = auto_focus_fixture(&ctx);
+        ctx.begin_pass(key_input(&[Key::C, Key::G, Key::ArrowLeft]));
+        app.keyboard(&ctx);
+        assert!(app.grid && app.compare.is_none());
+        assert_eq!(app.current, 0);
+        let _ = ctx.end_pass();
+    }
+    #[test]
+    fn activating_compare_or_jumping_to_end_targets_the_visible_photo_for_delete() {
+        let ctx = egui::Context::default();
+        let mut app = auto_focus_fixture(&ctx);
+        app.folder_editor
+            .select(0, &app.visible, egui::Modifiers::NONE);
+        app.enter_compare();
+        assert_eq!(app.current, 1);
+        app.toggle_pending_deletion();
+        assert_eq!(app.pending_deletions, BTreeSet::from([1]));
+        app.activate_compare(0);
+        app.toggle_pending_deletion();
+        assert_eq!(app.pending_deletions, BTreeSet::from([0, 1]));
+        app.pending_deletions.clear();
+        ctx.begin_pass(key_input(&[Key::E, Key::End, Key::Delete]));
+        app.keyboard(&ctx);
+        assert_eq!(app.current, 2);
+        assert_eq!(app.pending_deletions, BTreeSet::from([2]));
+        let _ = ctx.end_pass();
+    }
+    #[test]
+    fn compare_boundary_does_not_switch_active_pane_or_clear_selection() {
+        let ctx = egui::Context::default();
+        let mut app = auto_focus_fixture(&ctx);
+        app.enter_compare();
+        app.folder_editor.photos = BTreeSet::from([1, 2]);
+        app.next(-1);
+        assert_eq!(app.current, 1);
+        assert_eq!(app.compare.unwrap().active, 1);
+        assert_eq!(app.folder_editor.photos, BTreeSet::from([1, 2]));
+    }
+    #[test]
+    fn crop_shortcut_stops_later_main_window_commands_in_same_frame() {
+        let ctx = egui::Context::default();
+        let mut app = auto_focus_fixture(&ctx);
+        ctx.begin_pass(key_input(&[Key::T, Key::Delete, Key::G]));
+        app.keyboard(&ctx);
+        assert!(app.crop_editor.is_some() || app.crop_requested);
+        assert!(app.pending_deletions.is_empty());
+        assert!(!app.grid);
+        let _ = ctx.end_pass();
     }
     #[test]
     fn comparing_keeps_two_distinct_photos_and_keyboard_navigation_skips_reference() {

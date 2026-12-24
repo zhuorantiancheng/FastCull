@@ -39,6 +39,30 @@ struct MetaTask {
     version: u64,
     retry: bool,
 }
+const MIB: usize = 1024 * 1024;
+
+// CPU-side results awaiting a visible loupe, separate from the displayed
+// texture cache and the RAW editor's linear frame.
+fn full_budget() -> usize {
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
+        let mut status = MEMORYSTATUSEX {
+            dwLength: std::mem::size_of::<MEMORYSTATUSEX>() as u32,
+            ..Default::default()
+        };
+        // SAFETY: valid writable buffer with the documented size.
+        if unsafe { GlobalMemoryStatusEx(&mut status) } != 0 {
+            return match status.ullAvailPhys >> 30 {
+                0..=3 => 96 * MIB,
+                4..=7 => 256 * MIB,
+                _ => 512 * MIB,
+            };
+        }
+    }
+    256 * MIB
+}
+
 struct Queue {
     reference: Option<usize>,
     tasks: Vec<Task>,
@@ -47,6 +71,8 @@ struct Queue {
     results: Vec<Decoded>,
     full_sizes: BTreeMap<usize, [usize; 2]>,
     current: usize,
+    forward: bool,
+    full_budget: usize,
     generation: u64,
     stop: bool,
     meta: BTreeMap<usize, MetaTask>,
@@ -66,6 +92,8 @@ impl Queue {
             results: Vec::new(),
             full_sizes: BTreeMap::new(),
             current: 0,
+            forward: true,
+            full_budget: full_budget(),
             generation: 0,
             stop: false,
             meta: (0..count)
@@ -88,12 +116,21 @@ impl Queue {
         }
     }
     fn navigate(&mut self, index: usize) {
+        if index != self.current {
+            self.forward = index > self.current;
+        }
+        self.full_budget = full_budget();
         self.current = index;
         self.generation = self.generation.wrapping_add(1);
-        self.idle_full.clear();
+        let idle = std::mem::take(&mut self.idle_full);
         // Keep useful queued neighbours as well as in-flight decodes.
         self.tasks.retain(|task| {
-            let keep = task.index.abs_diff(index) <= 3 || Some(task.index) == self.reference;
+            let stale_warmup = task.level == Level::Full
+                && idle.contains(&task.index)
+                && task.index != index
+                && Some(task.index) != self.reference;
+            let keep = !stale_warmup
+                && (task.index.abs_diff(index) <= 3 || Some(task.index) == self.reference);
             if !keep {
                 self.pending.remove(task);
             }
@@ -106,6 +143,7 @@ impl Queue {
             }
             keep
         });
+        self.trim_results();
     }
     fn publish(&mut self, decoded: Decoded) {
         if self.stop || !self.pending.contains(&decoded.task) {
@@ -119,22 +157,63 @@ impl Queue {
             return;
         }
         self.results.push(decoded);
-        // Bound pixels, not just message count: parallel thumbnails are tiny.
-        // Keeping a batch avoids repeatedly decoding it during texture uploads.
-        while self.results.len() > 64
-            || (self.results.len() > 1
-                && self
-                    .results
-                    .iter()
-                    .map(|d| d.result.as_ref().map_or(0, |(_, p)| p.pixels.len() * 4))
-                    .sum::<usize>()
-                    > 96 * 1024 * 1024)
+        self.trim_results();
+    }
+    fn request_intermediate(&mut self, parent: Task, edge: u32) -> bool {
+        let level = Level::Fit(edge);
+        if self.stop
+            || !self.pending.contains(&parent)
+            || !matches!(parent.level, Level::Fit(wanted) if wanted > edge)
+            || (self.current != parent.index && self.reference != Some(parent.index))
+            || self
+                .pending
+                .iter()
+                .any(|t| t.index == parent.index && t.level == level)
         {
+            return false;
+        }
+        // A different worker can paint the intermediate without delaying the
+        // final fit. UI fit_edge_loaded prevents a late preview downgrading it.
+        let task = Task { level, ..parent };
+        self.pending.insert(task);
+        self.tasks.push(task);
+        true
+    }
+    fn decode_rank(&self, task: Task) -> (usize, bool, usize) {
+        let (class, distance) = rank(task, self.current, self.reference);
+        let behind = task.level == Level::Full
+            && task.index != self.current
+            && Some(task.index) != self.reference
+            && (task.index > self.current) != self.forward;
+        (class, behind, distance)
+    }
+    fn trim_results(&mut self) {
+        // A 25.6 MP RGBA image alone exceeds the old shared 96 MiB cap.
+        // Allow one oversized result per class so neither can starve.
+        loop {
+            let mut counts = [0usize; 2];
+            let mut bytes = [0usize; 2];
+            for d in &self.results {
+                let group = usize::from(d.task.level == Level::Full);
+                counts[group] += 1;
+                bytes[group] += d
+                    .result
+                    .as_ref()
+                    .map_or(0, |(_, p)| p.pixels.capacity() * 4);
+            }
+            let full = if counts[1] > 3 || (counts[1] > 1 && bytes[1] > self.full_budget) {
+                true
+            } else if counts[0] > 64 || (counts[0] > 1 && bytes[0] > 96 * MIB) {
+                false
+            } else {
+                break;
+            };
             let worst = self
                 .results
                 .iter()
                 .enumerate()
-                .max_by_key(|(_, d)| rank(d.task, self.current, self.reference))
+                .filter(|(_, d)| (d.task.level == Level::Full) == full)
+                .max_by_key(|(_, d)| self.decode_rank(d.task))
                 .unwrap()
                 .0;
             let removed = self.results.swap_remove(worst);
@@ -149,14 +228,17 @@ pub struct Pool {
 }
 // Serialize only the first probe for one photo, not independent photos. Failed
 // probes remain retryable (unlike caching Result in OnceLock).
-fn read_info(cache: &Mutex<Option<ArwInfo>>, path: &std::path::Path) -> anyhow::Result<ArwInfo> {
+fn read_info(
+    cache: &Mutex<Option<ArwInfo>>,
+    path: &std::path::Path,
+) -> anyhow::Result<(ArwInfo, bool)> {
     let mut cached = cache.lock().unwrap_or_else(|e| e.into_inner());
     if let Some(info) = cached.as_ref() {
-        return Ok(info.clone());
+        return Ok((info.clone(), false));
     }
     let info = ArwInfo::read(path)?;
     *cached = Some(info.clone());
-    Ok(info)
+    Ok((info, true))
 }
 /// `egui::Color32` is `#[repr(C)] [u8; 4]`, so an opaque RGBA8 buffer can be
 /// moved instead of copied pixel by pixel (25 MP costs ~27 ms on the reference
@@ -252,7 +334,7 @@ impl Pool {
                                     .iter()
                                     .enumerate()
                                     .filter(|(_, t)| eligible(worker, t, &q))
-                                    .min_by_key(|(_, t)| rank(**t, q.current, q.reference))
+                                    .min_by_key(|(_, t)| q.decode_rank(**t))
                                     .map(|(i, _)| i);
                                 if let Some(i) = candidate {
                                     break q.tasks.swap_remove(i);
@@ -267,7 +349,42 @@ impl Pool {
                             || -> anyhow::Result<_> {
                                 let path =
                                     paths[task.index].read().unwrap_or_else(|e| e.into_inner());
-                                let info = read_info(&infos[task.index], &path)?;
+                                let (info, fresh) = read_info(&infos[task.index], &path)?;
+                                // Before the first metadata result reaches the UI it cannot
+                                // know the file has an icon. Publish it ahead of the 200px job.
+                                if fresh
+                                    && task.level == Level::Thumb
+                                    && info.has_fast_thumb()
+                                    && let Ok(p) =
+                                        imaging::decode_level(&path, &info, Level::FastThumb)
+                                {
+                                    let icon = Task {
+                                        level: Level::FastThumb,
+                                        ..task
+                                    };
+                                    let mut q = queue.0.lock().unwrap();
+                                    if !q.stop
+                                        && q.pending.contains(&task)
+                                        && q.pending.insert(icon)
+                                    {
+                                        q.publish(Decoded {
+                                            task: icon,
+                                            result: Ok((
+                                                info.clone(),
+                                                color_image(p.width, p.height, p.rgba),
+                                            )),
+                                            ms: start.elapsed().as_secs_f64() * 1000.,
+                                        });
+                                        drop(q);
+                                        ctx.request_repaint();
+                                    }
+                                }
+                                if matches!(task.level, Level::Fit(_))
+                                    && let Some(edge) = info.native_fit_edge(&path)
+                                    && queue.0.lock().unwrap().request_intermediate(task, edge)
+                                {
+                                    queue.1.notify_all();
+                                }
                                 let p = imaging::decode_level_with_geometry(
                                     &path,
                                     &info,
@@ -329,7 +446,7 @@ impl Pool {
                     };
                     let result = std::panic::catch_unwind(|| -> anyhow::Result<ArwInfo> {
                         let path = index_paths[index].read().unwrap_or_else(|e| e.into_inner());
-                        read_info(&infos[index], &path)
+                        read_info(&infos[index], &path).map(|(info, _)| info)
                     })
                     .map_err(|_| "capture index panicked".to_owned())
                     .and_then(|v| v.map_err(|e| format!("{e:#}")));
@@ -425,23 +542,7 @@ impl Pool {
         let path = self.locations[index]
             .read()
             .unwrap_or_else(|e| e.into_inner());
-        // An Adobe host or the metadata worker can hold the sidecar for a few
-        // milliseconds while reading; Windows then refuses the atomic replace.
-        // Retry briefly instead of surfacing a failure the user would have to
-        // repeat by hand.
-        let mut last = None;
-        for attempt in 0..4 {
-            match xmp::write(&path, updates) {
-                Ok(_) => return Ok(()),
-                Err(error) => {
-                    last = Some(error);
-                    if attempt < 3 {
-                        thread::sleep(std::time::Duration::from_millis(10));
-                    }
-                }
-            }
-        }
-        Err(last.expect("at least one write attempt"))
+        write_xmp(&path, updates)
     }
     pub fn navigate(&self, index: usize) {
         self.queue.0.lock().unwrap().navigate(index);
@@ -472,6 +573,34 @@ impl Pool {
     }
     pub fn warm_full(&self, index: usize) {
         self.enqueue(index, Level::Full, true);
+    }
+    /// For Sony's separate medium and large JPEGs start preparing the loupe
+    /// after a short pause. Keep the slower policy under memory pressure.
+    pub fn warm_delay(
+        &self,
+        path: &std::path::Path,
+        info: Option<&ArwInfo>,
+    ) -> std::time::Duration {
+        let early = path
+            .extension()
+            .is_some_and(|x| x.eq_ignore_ascii_case("arw"))
+            && info.is_some_and(|i| {
+                i.raw_size.is_none()
+                    && i.jpeg.offset != i.preview.offset
+                    && i.image_size.is_some_and(|(w, h)| {
+                        u64::from(w) * u64::from(h) * 4
+                            <= self.queue.0.lock().unwrap().full_budget as u64
+                    })
+            });
+        std::time::Duration::from_millis(if early { 100 } else { 300 })
+    }
+    pub fn loupe_offsets(&self, frame_bytes: Option<usize>) -> &'static [isize] {
+        let budget = self.queue.0.lock().unwrap().full_budget;
+        loupe_offsets(budget, frame_bytes)
+    }
+    #[cfg(any(windows, target_os = "macos"))]
+    pub fn room_for_raw_neighbor(&self) -> bool {
+        self.queue.0.lock().unwrap().full_budget >= 512 * MIB
     }
     fn enqueue(&self, index: usize, level: Level, idle: bool) {
         let mut q = self.queue.0.lock().unwrap();
@@ -558,6 +687,27 @@ impl Pool {
             .any(|t| t.index == index && t.level == level)
     }
 }
+
+// Until the current texture is ready, don't start extra speculative work.
+// The actual results are still bounded separately for mixed camera sizes.
+fn loupe_offsets(budget: usize, frame_bytes: Option<usize>) -> &'static [isize] {
+    match frame_bytes {
+        Some(n) if n > 0 && n <= budget / 3 => &[1, 2, -1],
+        Some(n) if n > budget / 2 => &[1],
+        _ => &[1, -1],
+    }
+}
+
+pub(crate) fn write_xmp(path: &std::path::Path, updates: &xmp::Updates) -> anyhow::Result<()> {
+    // Adobe or the metadata worker can briefly hold the sidecar open.
+    for _ in 0..3 {
+        if xmp::write(path, updates).is_ok() {
+            return Ok(());
+        }
+        thread::sleep(std::time::Duration::from_millis(10));
+    }
+    xmp::write(path, updates).map(|_| ())
+}
 impl Drop for Pool {
     fn drop(&mut self) {
         self.queue.0.lock().unwrap().stop = true;
@@ -571,6 +721,46 @@ impl Drop for Pool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn quick_sony_warmup_respects_budget_and_drops_stale_work() {
+        let path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/tiny.jpg");
+        let mut info = ArwInfo::read(&path).unwrap();
+        info.preview.offset = 20;
+        info.image_size = Some((6192, 4128));
+        let pool = Pool {
+            queue: Arc::new((Mutex::new(Queue::new(3)), Condvar::new())),
+            locations: Arc::new(Vec::new()),
+            metadata_workers: Vec::new(),
+        };
+        let arw = path.with_extension("ArW");
+        pool.queue.0.lock().unwrap().full_budget = 512 * MIB;
+        assert_eq!(pool.warm_delay(&arw, Some(&info)).as_millis(), 100);
+        assert_eq!(pool.warm_delay(&path, Some(&info)).as_millis(), 300);
+        pool.queue.0.lock().unwrap().full_budget = 96 * MIB;
+        assert_eq!(pool.warm_delay(&arw, Some(&info)).as_millis(), 300);
+        pool.warm_full(0);
+        pool.request(2, Level::Full);
+        pool.navigate(1);
+        assert!(!pool.requested(0, Level::Full));
+        assert!(pool.requested(2, Level::Full));
+    }
+    #[test]
+    fn intermediate_fit_is_visible_only_and_cannot_complete_the_larger_request() {
+        let mut q = Queue::new(5);
+        let parent = result(1, Level::Fit(2560), 0).task;
+        q.pending.insert(parent);
+        assert!(!q.request_intermediate(parent, 1620));
+        q.reference = Some(1);
+        assert!(!q.request_intermediate(parent, 2560));
+        assert!(q.request_intermediate(parent, 1620));
+        assert!(!q.request_intermediate(parent, 1620));
+        let small = q.tasks.pop().unwrap();
+        assert_eq!(small.level, Level::Fit(1620));
+        assert!(!q.request_intermediate(small, 1620));
+        assert!(q.pending.remove(&small));
+        assert!(q.pending.remove(&parent));
+        assert!(!q.request_intermediate(parent, 1620));
+    }
     #[test]
     fn warm_full_waits_for_loupe_without_blocking_previews_or_redecoding() {
         let mut q = Queue::new(3);
@@ -792,6 +982,64 @@ mod tests {
             result: Err("fixture".into()),
             ms: 0.,
         }
+    }
+    fn publish_pixels(q: &mut Queue, index: usize, level: Level) {
+        let path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/tiny.jpg");
+        let mut d = result(index, level, q.generation);
+        d.result = Ok((
+            ArwInfo::read(&path).unwrap(),
+            egui::ColorImage::filled([8, 8], egui::Color32::WHITE),
+        ));
+        q.pending.insert(d.task);
+        q.publish(d);
+    }
+    #[test]
+    fn oversized_full_and_thumbnail_can_wait_together_in_either_order() {
+        for levels in [[Level::Full, Level::Thumb], [Level::Thumb, Level::Full]] {
+            let mut q = Queue::new(2);
+            q.full_budget = 1;
+            for level in levels {
+                publish_pixels(&mut q, usize::from(level == Level::Full), level);
+            }
+            assert_eq!(q.results.len(), 2);
+            assert_eq!(q.pending.len(), 2);
+        }
+    }
+    #[test]
+    fn full_budget_follows_direction_and_preserves_foreground() {
+        let mut q = Queue::new(8);
+        for (current, ahead, behind) in [(4, 5, 3), (3, 2, 4)] {
+            q.navigate(current);
+            q.full_budget = 8 * 8 * 4;
+            publish_pixels(&mut q, ahead, Level::Full);
+            publish_pixels(&mut q, behind, Level::Full);
+            assert_eq!(q.results.len(), 1);
+            assert_eq!(q.results[0].task.index, ahead);
+            assert!(!q.pending.iter().any(|t| t.index == behind));
+            publish_pixels(&mut q, current, Level::Full);
+            assert_eq!(q.results[0].task.index, current);
+            q.pending.clear();
+            q.results.clear();
+        }
+    }
+    #[test]
+    fn loupe_lookahead_is_bounded_by_frame_cost() {
+        assert_eq!(loupe_offsets(512 * MIB, None), &[1, -1]);
+        assert_eq!(loupe_offsets(512 * MIB, Some(100 * MIB)), &[1, 2, -1]);
+        assert_eq!(loupe_offsets(512 * MIB, Some(233 * MIB)), &[1, -1]);
+        assert_eq!(loupe_offsets(96 * MIB, Some(100 * MIB)), &[1]);
+    }
+    #[test]
+    fn full_batch_protects_reference_and_drops_old_pending_keys() {
+        let mut q = Queue::new(8);
+        q.navigate(3);
+        q.reference = Some(0);
+        for i in [0, 2, 3, 4] {
+            publish_pixels(&mut q, i, Level::Full);
+        }
+        assert_eq!(q.results.len(), 3);
+        assert_eq!(q.pending.len(), 3);
+        assert!(!q.pending.iter().any(|t| t.index == 2));
     }
     #[test]
     fn stale_results_cannot_block_latest_current_photo() {

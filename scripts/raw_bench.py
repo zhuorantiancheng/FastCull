@@ -330,6 +330,9 @@ def prepare_env(run: Path, smoke: Path, drag: int = 0) -> dict[str, str]:
         "FASTCULL_RAW_PREWARM_DELAY_MS",
         "FASTCULL_RAW_SMOKE_DELAY_MS",
         "FASTCULL_RAW_AHD_WARMUP",
+        "FASTCULL_RAW_INSPECT_ONLY",
+        "FASTCULL_RAW_PRIME",
+        "FASTCULL_RAW_REUSE_SMOKE",
     ):
         env.pop(key, None)
     temp = run / "tmp"
@@ -345,6 +348,8 @@ def prepare_env(run: Path, smoke: Path, drag: int = 0) -> dict[str, str]:
         "FASTCULL_RAW_PRELOAD_SMOKE": "1",
         "FASTCULL_RAW_TRACE_DIR": str(trace),
         "FASTCULL_RAW_TRACE_ID": run.name,
+        "FASTCULL_RAW_CACHE_DIR": str(run / "cache"),
+        "FASTCULL_DNG_CACHE_DIR": str(run / "dng"),
         "FASTCULL_LOG_DIR": str(logs),
         "FASTCULL_SETTINGS_FILE": str(run / "settings.txt"),
         "FASTCULL_APPEARANCE_FILE": str(run / "appearance.txt"),
@@ -353,6 +358,10 @@ def prepare_env(run: Path, smoke: Path, drag: int = 0) -> dict[str, str]:
     })
     if drag:
         env["FASTCULL_RAW_DRAG_SMOKE"] = str(drag)
+    if ENV_OPTIONS.get("inspect_only"):
+        env["FASTCULL_RAW_INSPECT_ONLY"] = "1"
+    if ENV_OPTIONS.get("no_prime"):
+        env["FASTCULL_RAW_PRIME"] = "0"
     if ENV_OPTIONS.get("no_prewarm"):
         env["FASTCULL_RAW_PREWARM"] = "0"
     entropy_mode = ENV_OPTIONS.get("entropy_mode")
@@ -491,17 +500,47 @@ def cleanup_traced_windows_processes(run: Path) -> dict:
 
 def copy_fixture(source: Path, destination: Path, fmt: str,
                  dng_sidecar: bool = False) -> dict:
-    shutil.copyfile(source, destination)
+    with source.open("rb") as src, destination.open("xb") as dst:
+        shutil.copyfileobj(src, dst, 1024 * 1024)
     sidecar = None
     if fmt in ("arw", "nef") or (fmt == "dng" and dng_sidecar):
         sidecar = destination.with_suffix(".xmp")
-        sidecar.write_text(RECIPE_XMP, encoding="utf-8")
+        with sidecar.open("x", encoding="utf-8") as out:
+            out.write(RECIPE_XMP)
     before = sha256(destination)
     return {
         "private_copy": destination.name,
         "private_sha256_before": before,
         "sidecar": sidecar.name if sidecar else None,
-        "recipe": "adobe-standard-+1ev-sharpness0-nr0" if sidecar else "embedded-adobe-color",
+        "sidecar_sha256_before": sha256(sidecar) if sidecar else None,
+        "recipe": "adobe-standard-+1ev-sharpness0-nr0" if sidecar else "embedded",
+    }
+
+
+def verify_copy(source: Path, copy: dict, original: Path, before: str,
+                result_file: Path, problems: list[str]) -> dict:
+    after = sha256(source)
+    unchanged = sha256(original) == before
+    sidecar = source.with_suffix(".xmp")
+    sidecar_after = sha256(sidecar) if sidecar.is_file() else None
+    inspect = ENV_OPTIONS.get("inspect_only", False)
+    if not unchanged or copy["private_sha256_before"] != before:
+        problems.append("original changed or private copy did not match original")
+    if not result_file.is_file():
+        problems.append("smoke did not finish")
+    elif inspect and "inspect=true dirty=false full=true" not in result_file.read_text(encoding="utf-8"):
+        problems.append("read-only inspection failed")
+    if after != before and (inspect or source.suffix.lower() != ".dng"):
+        problems.append("unexpected RAW modification")
+    if inspect and sidecar_after != copy["sidecar_sha256_before"]:
+        problems.append("inspection changed or created a sidecar")
+    return {
+        "source_unchanged": unchanged,
+        "private_sha256_after": after,
+        "private_mutated": after != copy["private_sha256_before"],
+        "expected_private_mutation": not inspect and source.suffix.lower() == ".dng",
+        "sidecar_changed": sidecar_after != copy["sidecar_sha256_before"],
+        "copy": copy,
     }
 
 
@@ -515,7 +554,9 @@ def run_cold(exe: Path, fixture: Path, fmt: str, run: Path, timeout: float,
     smoke = run / "smoke"
     env = prepare_env(run, smoke, drag)
     state = run / "state.txt"
-    state.write_text(f"{source.resolve()}|0||0\n", encoding="utf-8")
+    # A path-only request must not reset ratings, labels or flags on open.
+    updates = "" if ENV_OPTIONS.get("inspect_only") else "|0||0"
+    state.write_text(f"{source.resolve()}{updates}\n", encoding="utf-8")
     started = unix_us()
     process = subprocess.Popen(
         [str(exe), "--open", str(state)],
@@ -546,13 +587,13 @@ def run_cold(exe: Path, fixture: Path, fmt: str, run: Path, timeout: float,
             anchor = int((smoke / "open-start-us.txt").read_text().strip())
         except ValueError:
             pass
-    ok, problems = validate_run(events, anchor_us=anchor)
-    after = sha256(source)
+    _, problems = validate_run(events, anchor_us=anchor)
+    check = verify_copy(source, copy, fixture, original_before, result_file, problems)
     return {
         "format": fmt,
         "mode": "cold",
-        "status": "ok" if outcome == result_file and ok else "failed",
-        "problems": problems if not ok else ([] if outcome == result_file else ["smoke did not finish"]),
+        "status": "ok" if outcome == result_file and not problems else "failed",
+        "problems": problems,
         "launch_started_unix_us": started,
         "launch_finished_unix_us": finished,
         "anchor_unix_us": anchor,
@@ -563,11 +604,7 @@ def run_cold(exe: Path, fixture: Path, fmt: str, run: Path, timeout: float,
         "smoke_error": error_file.read_text(encoding="utf-8", errors="replace").strip()
         if error_file.is_file() else None,
         "trace_files": trace_files,
-        "source_unchanged": sha256(fixture) == original_before,
-        "private_sha256_after": after,
-        "private_mutated": after != copy["private_sha256_before"],
-        "expected_private_mutation": fmt == "dng",
-        "copy": copy,
+        **check,
         "events": events,
     }
 
@@ -639,12 +676,15 @@ def run_reuse(exe: Path, fixture: Path, fmt: str, run: Path, timeout: float,
             if event.get("unix_us", 0) >= submit - 50_000
         ]
         capture = first(segment, "capture", after=submit, name="00-loaded.png")
-        ok, problems = validate_run(segment, anchor_us=submit)
+        _, problems = validate_run(segment, anchor_us=submit)
+        if not closed:
+            problems.append("editor did not acknowledge close")
+        check = verify_copy(source, copy, fixture, original_before, result_file, problems)
         samples.append({
             "iteration": index,
             "warmup": index == 0,
-            "status": "ok" if outcome == result_file and ok else "failed",
-            "problems": problems if not ok else ([] if outcome == result_file else ["smoke did not finish"]),
+            "status": "ok" if outcome == result_file and not problems else "failed",
+            "problems": problems,
             "submit_unix_us": submit,
             "capture_unix_us": capture.get("unix_us") if capture else None,
             "t_full100_ms": ms_between(capture.get("unix_us") if capture else None, submit),
@@ -655,12 +695,9 @@ def run_reuse(exe: Path, fixture: Path, fmt: str, run: Path, timeout: float,
             if error_file.is_file() else None,
             "events": segment,
             "trace_files": trace_files,
-            "source_unchanged": sha256(fixture) == original_before,
-            "private_sha256_after": sha256(source),
-            "private_mutated": sha256(source) != copy["private_sha256_before"],
-            "expected_private_mutation": fmt == "dng",
+            **check,
         })
-        if outcome != result_file:
+        if outcome != result_file or problems:
             break
     if process is not None:
         try:
@@ -772,9 +809,12 @@ def dispatch_summary(events: list[dict]) -> dict | None:
 
 
 def metrics_from_events(events: list[dict], anchor_us: int | None) -> dict:
+    prefetch = first(events, "prime_started", speculative=True)
+    decode_before_open = first(events, "decode_done") if prefetch else None
     if anchor_us is not None:
         events = [event for event in events if event.get("unix_us", 0) >= anchor_us]
-    decode = first(events, "decode_done")
+    prime = first(events, "prime_matched")
+    decode = first(events, "decode_done") or (decode_before_open if prime else None)
     quick = first(events, "quick_ready")
     full_scene = first(events, "scene_ready", full=True)
     scene = full_scene or first(events, "scene_ready")
@@ -806,9 +846,12 @@ def metrics_from_events(events: list[dict], anchor_us: int | None) -> dict:
     preload = first(events, "capture", name="00-preloaded-100.png")
     preload_switch = first(events, "preload_switch")
     unpack_us = None
-    if decode and not decode.get("reused"):
+    if decode and not decode.get("reused") and decode is not decode_before_open:
         unpack_us = decode.get("unpack_done_unix_us")
     metrics = {
+        "speculative": bool(prefetch),
+        "prime_matched": bool(prime),
+        "ready_at_request": prime.get("ready_at_request") if prime else None,
         "t_quick_ms": ms_between(quick.get("unix_us") if quick else None, anchor_us),
         "t_unpack_ms": ms_between(unpack_us, anchor_us),
         "t_scene_ms": ms_between(
@@ -903,9 +946,13 @@ def main() -> int:
     parser.add_argument("--smoke-delay-ms", type=int, default=None,
                         help="wait this long after the photo loads before auto-opening the editor")
     parser.add_argument("--prewarm-delay-ms", type=int, default=None,
-                        help="idle delay before prewarming the session editor (default 800)")
+                        help="override the default staged prewarm (device at 100 ms, photo at 500 ms)")
     parser.add_argument("--no-prewarm", action="store_true",
                         help="disable the session editor prewarm (cold comparison)")
+    parser.add_argument("--no-prime", action="store_true",
+                        help="disable read-ahead of the RAW scene, keeping editor prewarm")
+    parser.add_argument("--inspect-only", action="store_true",
+                        help="open at 100 percent without editing and verify RAW and sidecar hashes")
     parser.add_argument("--entropy-mode", choices=["default", "parallel", "gpu", "cpu"],
                         default="default",
                         help="FASTCULL_RAW_ENTROPY override for the tile-entropy A/B "
@@ -917,7 +964,15 @@ def main() -> int:
     parser.add_argument("--manifest-only", action="store_true")
     args = parser.parse_args()
     args.formats = [part.strip().lower() for part in args.formats.split(",") if part.strip()]
+    if not args.formats or set(args.formats) - {"arw", "nef", "dng"}:
+        parser.error("select arw, nef or dng")
+    if args.runs <= 0 or args.timeout <= 0 or (args.drag and not 2 <= args.drag <= 64):
+        parser.error("runs and timeout must be positive and drag must be 0 or in 2..64")
+    if args.inspect_only and args.drag:
+        parser.error("--inspect-only cannot be combined with --drag")
     ENV_OPTIONS.update({
+        "inspect_only": args.inspect_only,
+        "no_prime": args.no_prime,
         "no_prewarm": args.no_prewarm,
         "prewarm_delay_ms": args.prewarm_delay_ms,
         "smoke_delay_ms": args.smoke_delay_ms,
@@ -942,8 +997,12 @@ def main() -> int:
         print(text)
         return 0
     fixtures = resolve_fixtures(args)
+    if set(fixtures) != set(args.formats) or not all(p.is_file() for p in fixtures.values()):
+        parser.error("a requested RAW fixture is missing")
     out = (args.out or ROOT / f".agent-temp/{time.strftime('%Y-%m-%d')}-raw-bench/{time.strftime('%H%M%S')}").resolve()
     out.mkdir(parents=True, exist_ok=True)
+    if any(out.iterdir()):
+        parser.error("choose an empty output directory for a fresh run")
     args.exe = args.exe.resolve()
     if not args.exe.is_file():
         print(f"missing exe: {args.exe}", file=sys.stderr)
@@ -967,8 +1026,11 @@ def main() -> int:
         "recipe": {
             "arw": "Adobe Standard, +1 EV, sharpness/NR disabled, WB 5500/0",
             "nef": "Adobe Standard, +1 EV, sharpness/NR disabled, WB 5500/0",
-            "dng": "embedded Adobe Color +0.75 EV, no extra sidecar",
+            "dng": ("Adobe Standard, +1 EV, sharpness/NR disabled, WB 5500/0"
+                    if args.dng_sidecar else "fixture's embedded settings, no extra sidecar"),
         },
+        "inspect_only": args.inspect_only,
+        "prime_enabled": not args.no_prime,
         "drag_inputs": args.drag,
         "dng_sidecar": args.dng_sidecar,
         "smoke_delay_ms": args.smoke_delay_ms,
@@ -1010,7 +1072,7 @@ def main() -> int:
             values = [
                 run.get("t_full100_ms") for run in report["runs"]
                 if run.get("mode") == mode and run.get("format") == fmt
-                and not run.get("warmup")
+                and not run.get("warmup") and run.get("status") == "ok"
             ]
             summary[f"{mode}/{fmt}"] = summarize(values)
     report["summary"] = summary

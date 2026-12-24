@@ -22,12 +22,16 @@ p.add_argument("--session", action="store_true")
 p.add_argument("--broken-sidecar", action="store_true")
 p.add_argument("--features", action="store_true")
 p.add_argument("--folders", action="store_true", help="Folder tree and non-destructive organization plan QA")
+p.add_argument("--tree-drag", action="store_true", help="Check permitted and forbidden drag cursors without dropping files")
 p.add_argument("--bridge", action="store_true", help="Bridge path-only launch through the native detached helper")
 p.add_argument("--moves", action="store_true", help="Bridge continuous/batch real file move QA on private samples")
 p.add_argument("--cross-target", type=Path, help="Private destination on another volume for --moves")
 p.add_argument("--size", help="Private smoke viewport, e.g. 800x600")
 args = p.parse_args()
+assert not args.features or args.count >= 2, 'comparison mode needs two distinct photos'
+assert not args.session or args.pipe, '--session requires --pipe'
 assert not args.folders or (args.features and args.session and args.pipe), '--folders requires --features --session --pipe'
+assert not args.tree_drag or (args.folders and args.count >= 2), '--tree-drag requires --folders and photos in both folders'
 assert not args.bridge or (args.pipe and not args.session and not args.folders), '--bridge requires --pipe without --session/--folders'
 assert not args.moves or (args.bridge and args.features and args.count >= 4), '--moves requires --bridge --features and at least four photos'
 assert not args.cross_target or args.moves, '--cross-target requires --moves'
@@ -48,7 +52,7 @@ for i in range(args.count):
 photo_paths=sorted(photos.rglob('*.ARW'))
 if args.broken_sidecar:
     assert args.count > 1
-    (photos/'S0000.xmp').write_text('<broken>',encoding='utf-8')
+    photo_paths[0].with_suffix('.xmp').write_text('<broken>',encoding='utf-8')
 env = os.environ.copy()
 if args.moves: env['FASTCULL_BRIDGE_MOVE_SMOKE']='1'
 else: env.pop('FASTCULL_BRIDGE_MOVE_SMOKE',None)
@@ -56,6 +60,8 @@ if args.cross_target: env['FASTCULL_MOVE_SMOKE_CROSS']=str(args.cross_target.res
 else: env.pop('FASTCULL_MOVE_SMOKE_CROSS',None)
 if args.folders: env['FASTCULL_FOLDER_SMOKE']='1'
 else: env.pop('FASTCULL_FOLDER_SMOKE',None)
+if args.tree_drag: env['FASTCULL_TREE_SMOKE']='1'
+else: env.pop('FASTCULL_TREE_SMOKE',None)
 env["FASTCULL_LOG_DIR"] = str((args.scratch / "logs").resolve())
 env["FASTCULL_SMOKE_DIR"] = str((args.scratch / "screenshots").resolve())
 if args.features: env['FASTCULL_FEATURE_SMOKE']='1'
@@ -138,8 +144,12 @@ while time.perf_counter() - started < 65:
         mem.cb = ctypes.sizeof(mem)
         if psapi.GetProcessMemoryInfo(handle, ctypes.byref(mem), mem.cb):
             peak = max(peak, mem.PeakWorkingSetSize)
-    if (args.scratch / "screenshots/result.txt").exists():
+    result_path = args.scratch / "screenshots/result.txt"
+    if result_path.exists() and 'elapsed_ms=' in result_path.read_text(encoding='utf-8'):
         break
+    if any('ERROR PANIC' in log.read_text(encoding='utf-8',errors='replace')
+           for log in (args.scratch/'logs').glob('*.log')):
+        raise AssertionError('native smoke panicked; see the private application log')
     if proc and proc.poll() is not None:
         break
     time.sleep(0.1)
@@ -150,25 +160,49 @@ if proc:
     assert proc.returncode == 0, proc.returncode
 result = (args.scratch / "screenshots/result.txt").read_text(encoding="utf-8")
 assert "first_draw=true" in result and "error=None" in result and "stress_remaining=0" in result, result
+if args.tree_drag:
+    log = '\n'.join(p.read_text(encoding='utf-8') for p in (args.scratch/'logs').glob('*.log'))
+    for step, cursor in [(1, 'Move'), (2, 'NotAllowed')]:
+        assert f'native folder-tree drag step={step} cursor={cursor}; no move submitted' in log
 assert len(list((args.scratch / "screenshots").glob("*.png"))) == (21 if args.moves else (19 if args.folders else (13 if args.features else 5)))
 if args.moves:
     from hashlib import sha256
     old_paths=photo_paths
-    photo_paths=[Path(bytes.fromhex(line.split('\t')[1]).decode()) for line in (args.scratch/'screenshots/moved-paths.txt').read_text(encoding='utf-8').splitlines()]
-    assert all(not p.exists() and not p.with_suffix('.xmp').exists() for p in old_paths)
-    assert all(p.exists() and sha256(p.read_bytes()).digest()==sha256(private[int(p.stem[1:])%len(private)].read_bytes()).digest() for p in photo_paths)
-    assert all('END\n' in p.read_text(encoding='utf-8') for p in (args.scratch/'logs/moves').glob('*.txt'))
+    entries = [line.split('\t') for line in (args.scratch/'screenshots/moved-paths.txt').read_text(encoding='utf-8').splitlines()]
+    assert [int(entry[0]) for entry in entries] == list(range(len(old_paths)))
+    photo_paths = [Path(bytes.fromhex(entry[1]).decode()) for entry in entries]
+    # The controller moves indices 0..3. Any additional photos are bystanders.
+    targets = [photos/'再次移动', args.cross_target or photos/'精选', photos/'批量', photos/'批量']
+    seed_hashes = [sha256(p.read_bytes()).digest() for p in private]
+    for i, (old, current) in enumerate(zip(old_paths, photo_paths)):
+        expected = (targets[i] / old.name if i < len(targets) else old).resolve()
+        assert current == expected and current.is_file(), (old, expected, current)
+        if i < len(targets):
+            assert not old.exists() and not old.with_suffix('.xmp').exists(), old
+        assert sha256(current.read_bytes()).digest() == seed_hashes[int(old.stem[1:]) % len(private)]
+    assert 'xmp:Rating="5"' in photo_paths[0].with_suffix('.xmp').read_text(encoding='utf-8')
+    if args.cross_target:
+        assert 'xmp:Rating="3"' in photo_paths[1].with_suffix('.xmp').read_text(encoding='utf-8')
+    journals = list((args.scratch/'logs/moves').glob('*.txt'))
+    assert len(journals) == 4 + int(bool(args.cross_target))
+    assert all(p.read_text(encoding='utf-8').endswith('END\n') for p in journals)
 if args.features:
     from verify_feature_images import verify
-    visual_report=verify(args.scratch/'screenshots')
+    legacy_pipe = args.pipe and not (args.session or args.bridge)
+    visual_report=verify(args.scratch/'screenshots', expect_exposure=not legacy_pipe)
 sidecar = photo_paths[-1].with_suffix('.xmp').read_text(encoding="utf-8")
-assert 'xmp:Rating="4"' in sidecar and 'xmp:Label="Purple"' in sidecar and 'sr:Flag="reject"' in sidecar, sidecar
+assert 'xmp:Rating="-1"' in sidecar and 'sr:RatingBeforeReject="4"' in sidecar and 'xmp:Label="Purple"' in sidecar, sidecar
+if args.features and legacy_pipe:
+    assert 'Exposure2012' not in sidecar, 'missing Lightroom parameters must not create an exposure edit'
 if args.broken_sidecar:
-    assert (photos/'S0000.xmp').read_text(encoding='utf-8')=='<broken>'
+    assert photo_paths[0].with_suffix('.xmp').read_text(encoding='utf-8')=='<broken>'
     assert any('metadata ' in p.read_text(encoding='utf-8') for p in (args.scratch/'logs').glob('*.log'))
 report = dict(count=args.count, pipe=args.pipe, bridge=args.bridge, elapsed_seconds=round(time.perf_counter()-started, 3),
               peak_working_set_mb=round(peak/1024**2, 1), app=result)
 if args.pipe: report['helper_return_seconds'] = round(helper_seconds, 3)
+if args.moves:
+    report['moves'] = dict(moved=len(targets), untouched=len(old_paths)-len(targets),
+                           transactions=len(journals), raw_hashes_checked=len(photo_paths))
 if args.features: report['visual']=visual_report
 if args.features:
     relative=json.loads((args.scratch/'screenshots/relative-link.json').read_text(encoding='utf-8'))

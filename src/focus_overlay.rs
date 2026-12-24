@@ -71,7 +71,14 @@ impl Overlay {
     }
     pub fn shortcut(&mut self, ctx: &egui::Context) {
         if !ctx.wants_keyboard_input()
-            && ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::O))
+            && ctx.input_mut(|i| {
+                let pressed = i.events.iter().any(|event| {
+                    matches!(event, egui::Event::Key {
+                    key: egui::Key::O, pressed: true, repeat: false, modifiers, ..
+                } if modifiers.is_none())
+                });
+                i.consume_key(egui::Modifiers::NONE, egui::Key::O) && pressed
+            })
         {
             self.enabled = !self.enabled;
         }
@@ -327,7 +334,14 @@ mod tests {
     fn focus_shortcut_does_not_consume_text_entry() {
         let ctx = egui::Context::default();
         let mut overlay = Overlay::default();
-        for typing in [true, false] {
+        for (typing, down, expected) in [
+            (true, true, false),
+            (true, false, false),
+            (false, true, true),
+            (false, true, true),
+            (false, false, true),
+            (false, true, false),
+        ] {
             let id = egui::Id::new("search");
             if typing {
                 ctx.memory_mut(|m| m.request_focus(id));
@@ -339,7 +353,7 @@ mod tests {
                     events: vec![egui::Event::Key {
                         key: egui::Key::O,
                         physical_key: None,
-                        pressed: true,
+                        pressed: down,
                         repeat: false,
                         modifiers: Default::default(),
                     }],
@@ -347,7 +361,7 @@ mod tests {
                 },
                 |ctx| overlay.shortcut(ctx),
             );
-            assert_eq!(overlay.enabled, !typing);
+            assert_eq!(overlay.enabled, expected);
         }
     }
 }

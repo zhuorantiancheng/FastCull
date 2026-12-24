@@ -32,13 +32,13 @@ pub fn release_idle_cache() {
     cancel_pending();
     DECODE.clear();
     native_raw::release_idle();
+    crate::dng::clear_decode_cache();
 }
 /// High-precision editor path. No exposure, Look, tone or sRGB encoding is baked
 /// into the returned ProPhoto pixels; those operations share one display recipe.
 /// Full GPU frames may carry a pending camera HueSatMap; CPU bitmap exporters
 /// must call Frame::materialize_hue_sat before consuming those pixels directly.
 pub fn render_scene(request: &SceneRequest) -> Result<SceneRendered> {
-    let started = Instant::now();
     let generation = GENERATION.load(Ordering::Acquire);
     let cancelled = || GENERATION.load(Ordering::Acquire) != generation;
     let values = if request.xmp.trim().is_empty() {
@@ -46,6 +46,35 @@ pub fn render_scene(request: &SceneRequest) -> Result<SceneRendered> {
     } else {
         xmp::parse_values(&request.xmp)?
     };
+    render_values(request, &values, Some(&DECODE), &cancelled)
+}
+
+/// The culler owns geometry and EV at draw time. Keep its decode transient so
+/// a large camera-RGB buffer isn't pinned after switching to JPEG or the grid.
+pub fn render_culling_scene(
+    request: &SceneRequest,
+    balance: Option<xmp::WhiteBalance>,
+    cancelled: &(dyn Fn() -> bool + Sync),
+) -> Result<SceneRendered> {
+    let mut values = xmp::parse_values(&request.xmp)?;
+    values.orientation = Some(1);
+    values.crop = None;
+    values.exposure = None;
+    if let Some(balance) = balance {
+        values.white_balance = Some(balance.into());
+    }
+    let result = render_values(request, &values, None, cancelled);
+    native_raw::release_idle();
+    result
+}
+
+fn render_values(
+    request: &SceneRequest,
+    values: &xmp::Values,
+    cache: Option<&crate::raw_decode_cache::Cache>,
+    cancelled: &(dyn Fn() -> bool + Sync),
+) -> Result<SceneRendered> {
+    let started = Instant::now();
     let wb = values
         .white_balance
         .as_ref()
@@ -58,9 +87,30 @@ pub fn render_scene(request: &SceneRequest) -> Result<SceneRendered> {
         tint,
         exposure: 0.,
     };
-    let decoded = DECODE.develop(&request.source, &settings, &cancelled, || {
-        native_raw::develop_linear(&request.source, &settings, &cancelled)
-    })?;
+    ensure!(!cancelled(), "已取消线性 RAW 显影");
+    // Only transient culling requests may own GPU camera stripes. Never
+    // insert their metadata-only CPU frame into the editor's decode cache.
+    #[cfg(any(windows, target_os = "macos"))]
+    let mut stripes = None;
+    let decoded = if let Some(cache) = cache {
+        cache.develop(&request.source, &settings, cancelled, || {
+            native_raw::develop_linear(&request.source, &settings, cancelled)
+        })?
+    } else {
+        #[cfg(any(windows, target_os = "macos"))]
+        let frame = {
+            let (frame, gpu) = native_raw::develop_culling(&request.source, &settings, cancelled)?;
+            stripes = gpu;
+            frame
+        };
+        #[cfg(not(any(windows, target_os = "macos")))]
+        let frame = native_raw::develop_linear(&request.source, &settings, cancelled)?;
+        crate::raw_decode_cache::Decoded {
+            source: std::sync::Arc::new(frame),
+            reused: false,
+        }
+    };
+    ensure!(!cancelled(), "已取消线性 RAW 显影");
     // t_unpack is derived from the decode-completion clock minus the native
     // post-processing time; only meaningful for a fresh (non-reused) decode.
     let decode_done_us = crate::raw_trace::unix_us();
@@ -116,13 +166,45 @@ pub fn render_scene(request: &SceneRequest) -> Result<SceneRendered> {
         ..Default::default()
     };
     let color_started = Instant::now();
-    let frame = crate::raw_color::prepare_from_path(
-        &request.source,
-        decoded.source,
-        &values,
-        request.max_edge,
-        &cancelled,
-    )?;
+    #[cfg(any(windows, target_os = "macos"))]
+    let prepared = if let Some(camera) = stripes {
+        let result = crate::raw_color::prepare_camera(
+            &request.source,
+            decoded.source.clone(),
+            values,
+            &camera,
+            cancelled,
+        );
+        drop(camera);
+        match result {
+            Ok(frame) => Some(frame),
+            Err(error) => {
+                ensure!(!cancelled(), "已取消 GPU 相机图像处理");
+                log::warn!("RAW GPU camera fallback: {error:#}");
+                return render_values(
+                    request,
+                    values,
+                    Some(&crate::raw_decode_cache::Cache::new()),
+                    cancelled,
+                );
+            }
+        }
+    } else {
+        None
+    };
+    #[cfg(not(any(windows, target_os = "macos")))]
+    let prepared = None;
+    let frame = if let Some(frame) = prepared {
+        frame
+    } else {
+        crate::raw_color::prepare_from_path(
+            &request.source,
+            decoded.source,
+            values,
+            request.max_edge,
+            cancelled,
+        )?
+    };
     timings.profile_ms = color_started.elapsed().as_secs_f64() * 1000.;
     timings.wall_ms = started.elapsed().as_secs_f64() * 1000.;
     let mut fields = vec![
@@ -182,10 +264,10 @@ pub fn render(request: &Request) -> Result<Rendered> {
         request
             .source
             .extension()
-            .is_some_and(|e| ["arw", "nef", "dng"]
+            .is_some_and(|e| ["arw", "nef", "cr2", "dng"]
                 .iter()
                 .any(|s| e.eq_ignore_ascii_case(s))),
-        "本地 RAW 显影仅支持 ARW、NEF、DNG"
+        "本地 RAW 显影仅支持 ARW、NEF、CR2、DNG"
     );
     let extension = request
         .output

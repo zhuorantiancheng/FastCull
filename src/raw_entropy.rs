@@ -1,10 +1,13 @@
-//! Strict tiled SOF3 / predictor-1 decoding. Unsupported encodings stay in LibRaw.
+//! Bounded lossless RAW streams. Unsupported encodings stay in LibRaw.
 use anyhow::{Context, Result, ensure};
 use std::{
     collections::{HashMap, HashSet},
     path::Path,
     sync::Arc,
 };
+#[path = "raw_packed.rs"]
+pub(crate) mod packed;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Kind {
     Sony = 1,
@@ -155,7 +158,12 @@ fn huffman(bytes: &[u8], cache: &mut Tables) -> Result<Arc<[u32]>> {
     cache.insert(bytes.to_vec(), result.clone());
     Ok(result)
 }
-fn jpeg(bytes: &[u8], cache: &mut Tables) -> Result<Tile> {
+fn jpeg(
+    bytes: &[u8],
+    cache: &mut Tables,
+    sample_limit: usize,
+    check_bayer_tables: bool,
+) -> Result<Tile> {
     ensure!(bytes.starts_with(&[255, 216]), "not JPEG");
     let mut at = 2usize;
     let mut frame = None;
@@ -187,7 +195,7 @@ fn jpeg(bytes: &[u8], cache: &mut Tables) -> Result<Tile> {
                         && channels > 0
                         && channels <= 4
                         && data.len() == 6 + 3 * channels
-                        && w * h * channels <= 2_000_000,
+                        && w * h * channels <= sample_limit,
                     "unsupported SOF3 dimensions"
                 );
                 let mut ids = Vec::new();
@@ -236,16 +244,21 @@ fn jpeg(bytes: &[u8], cache: &mut Tables) -> Result<Tile> {
                             .context("missing DC Huffman table")?
                             .clone(),
                     );
+                    // LibRaw's Bayer reader indexes tables by component and
+                    // repeats the last defined table for missing selectors.
+                    if check_bayer_tables {
+                        let reference = (0..=c as u8).rev().find_map(|i| tables.get(&i));
+                        ensure!(
+                            reference == Some(&selected[c]),
+                            "different Bayer JPEG table mapping"
+                        );
+                    }
                 }
                 let mut entropy = Vec::with_capacity(bytes.len() - at);
                 let mut ended = false;
-                while at < bytes.len() {
-                    let v = bytes[at];
-                    at += 1;
-                    if v != 255 {
-                        entropy.push(v);
-                        continue;
-                    }
+                while let Some(run) = memchr::memchr(255, &bytes[at..]) {
+                    entropy.extend_from_slice(&bytes[at..at + run]);
+                    at += run + 1;
                     let next = *bytes.get(at).context("truncated JPEG escape")?;
                     at += 1;
                     match next {
@@ -492,7 +505,12 @@ pub fn parse(bytes: &[u8], kind: Kind, width: usize, height: usize) -> Result<Im
     let mut tiles = Vec::with_capacity(offsets.len());
     let mut entropy_bytes = 0usize;
     for (i, (&offset, &len)) in offsets.iter().zip(sizes).enumerate() {
-        let mut tile = jpeg(t.bytes(offset as usize, len as usize)?, &mut cache)?;
+        let mut tile = jpeg(
+            t.bytes(offset as usize, len as usize)?,
+            &mut cache,
+            2_000_000,
+            false,
+        )?;
         entropy_bytes += tile.data.len();
         ensure!(
             entropy_bytes <= 512 * 1024 * 1024,
@@ -521,115 +539,154 @@ pub fn parse(bytes: &[u8], kind: Kind, width: usize, height: usize) -> Result<Im
         tiles,
     })
 }
-fn bits(bytes: &[u8], position: usize, n: usize) -> u32 {
-    if n == 0 {
-        return 0;
-    }
-    let p = position / 8;
-    let offset = position % 8;
-    let word = (0..4).fold(0u32, |v, i| {
-        (v << 8) | u32::from(bytes.get(p + i).copied().unwrap_or(0))
-    });
-    let mut window = word << offset;
-    if offset != 0 {
-        window |= u32::from(bytes.get(p + 4).copied().unwrap_or(0)) >> (8 - offset);
-    }
-    window >> (32 - n)
+// A single bounded load usually supplies both the Huffman code and its payload.
+// Padding the final window does not permit consuming any bits beyond the stream.
+#[inline(always)]
+fn bit_window(data: &[u8], position: usize) -> u32 {
+    let bytes = &data[position / 8..];
+    let word = if let Some(window) = bytes.first_chunk::<8>() {
+        u64::from_be_bytes(*window)
+    } else {
+        let mut tail = [0; 8];
+        tail[..bytes.len()].copy_from_slice(bytes);
+        u64::from_be_bytes(tail)
+    };
+    ((word << (position & 7)) >> 32) as u32
 }
-pub fn decode_tile(tile: &Tile, cancelled: &(dyn Fn() -> bool + Sync)) -> Result<Vec<u16>> {
-    let mut out = vec![0u16; tile.width * tile.height * tile.channels];
-    let mut position = 0usize;
-    let mut first = [1i32 << (tile.bits - 1); 4];
-    let mut left = [0i32; 4];
-    for y in 0..tile.height {
-        ensure!(!cancelled(), "已取消 RAW 熵解码");
-        for x in 0..tile.width {
-            for c in 0..tile.channels {
-                let table = &tile.tables[c];
-                let word = bits(&tile.data, position, 32);
-                let mut entry = table[(word >> 20) as usize];
-                if entry & 0x8000_0000 != 0 {
-                    entry = *table
-                        .get((entry & 0x7fff_ffff) as usize + ((word >> 16) & 15) as usize)
-                        .context("invalid secondary Huffman table")?;
-                }
-                let n = (entry >> 8) as usize;
-                let cat = (entry & 255) as usize;
-                ensure!(n > 0, "invalid Huffman code");
-                position += n;
-                let len = if cat == 16 { 0 } else { cat };
-                ensure!(
-                    position + len <= tile.data.len() * 8,
-                    "truncated JPEG entropy"
-                );
-                let value = if len == 0 {
-                    0
-                } else {
-                    ((word << n) >> (32 - len)) as i32
-                };
-                position += len;
-                let diff = if cat == 16 {
-                    -32768
-                } else if cat == 0 {
-                    0
-                } else if value & (1 << (cat - 1)) == 0 {
-                    value - ((1 << cat) - 1)
-                } else {
-                    value
-                };
-                let sum = if x == 0 {
-                    first[c] += diff;
-                    first[c]
-                } else {
-                    left[c] + diff
-                };
-                let value = sum as u16;
-                ensure!(
-                    u32::from(value) < 1u32 << tile.bits,
-                    "JPEG predictor outside precision"
-                );
-                left[c] = i32::from(value);
-                out[(y * tile.width + x) * tile.channels + c] = value;
-            }
+#[inline(always)]
+fn difference(data: &[u8], position: &mut usize, table: &[u32]) -> Result<u16> {
+    let word = bit_window(data, *position);
+    let mut code = table[(word >> 20) as usize];
+    if code & 0x8000_0000 != 0 {
+        code = *table
+            .get((code & 0x7fff_ffff) as usize + ((word >> 16) & 15) as usize)
+            .context("invalid secondary Huffman table")?;
+    }
+    let prefix = code >> 8;
+    let category = code & 255;
+    ensure!(
+        (1..=16).contains(&prefix) && category <= 16,
+        "invalid Huffman code"
+    );
+    let bits = if category == 16 { 0 } else { category };
+    *position += (prefix + bits) as usize;
+    ensure!(*position <= data.len() * 8, "truncated entropy stream");
+    if bits == 0 {
+        return Ok(if category == 16 { 0x8000 } else { 0 });
+    }
+    let value = (word << prefix) >> (32 - bits);
+    let bias = if value < 1 << (bits - 1) {
+        (1 << bits) - 1
+    } else {
+        0
+    };
+    Ok(value.wrapping_sub(bias) as u16)
+}
+
+// Predictor 1 seeds the next scan row from this row's first components.
+#[inline]
+fn decode_row<const C: usize>(
+    row: &mut [u16],
+    base: &mut [u16; C],
+    max: u32,
+    mut delta: impl FnMut(usize) -> Result<u16>,
+) -> Result<()> {
+    ensure!(
+        row.len() >= C && row.len().is_multiple_of(C),
+        "invalid entropy row"
+    );
+    let mut left = *base;
+    for pixel in row.chunks_exact_mut(C) {
+        for c in 0..C {
+            left[c] = left[c].wrapping_add(delta(c)?);
+            ensure!(u32::from(left[c]) <= max, "predictor outside precision");
+            pixel[c] = left[c];
         }
+    }
+    base.copy_from_slice(&row[..C]);
+    Ok(())
+}
+
+pub fn decode_tile(tile: &Tile, cancelled: &(dyn Fn() -> bool + Sync)) -> Result<Vec<u16>> {
+    let count = tile
+        .width
+        .checked_mul(tile.height)
+        .and_then(|n| n.checked_mul(tile.channels))
+        .context("invalid JPEG size")?;
+    ensure!(
+        (1..=160_000_000).contains(&count)
+            && (8..=16).contains(&tile.bits)
+            && tile.tables.len() == tile.channels,
+        "invalid JPEG layout"
+    );
+    let mut out = vec![0u16; count];
+    fn decode<const C: usize>(
+        tile: &Tile,
+        out: &mut [u16],
+        cancelled: &(dyn Fn() -> bool + Sync),
+    ) -> Result<()> {
+        let tables: [&[u32]; C] = std::array::from_fn(|i| tile.tables[i].as_ref());
+        ensure!(
+            tables.iter().all(|t| t.len() >= 4096),
+            "invalid entropy tables"
+        );
+        let mut first = [1 << (tile.bits - 1); C];
+        let mut position = 0;
+        let max = (1u32 << tile.bits) - 1;
+        for row in out.chunks_exact_mut(tile.width * C) {
+            ensure!(!cancelled(), "已取消 RAW 熵解码");
+            decode_row(row, &mut first, max, |c| {
+                difference(&tile.data, &mut position, tables[c])
+            })?;
+        }
+        Ok(())
+    }
+    match tile.channels {
+        1 => decode::<1>(tile, &mut out, cancelled)?,
+        2 => decode::<2>(tile, &mut out, cancelled)?,
+        3 => decode::<3>(tile, &mut out, cancelled)?,
+        4 => decode::<4>(tile, &mut out, cancelled)?,
+        _ => anyhow::bail!("unsupported JPEG channel count"),
     }
     Ok(out)
 }
-pub fn assemble(image: &Image, tile: &Tile, values: &[u32], out: &mut [u16]) -> Result<()> {
+// Output starts on the tile's first row. GPU results are u32, while the
+// CPU workers can place their u16 samples without widening a whole tile.
+fn place<T: Copy + Into<u32>>(
+    image: &Image,
+    tile: &Tile,
+    values: &[T],
+    out: &mut [u16],
+) -> Result<()> {
+    let stride = image.width * image.channels;
     ensure!(
-        values.len() == tile.width * tile.height * tile.channels
-            && out.len() == image.width * image.height * image.channels
-            && tile.x < image.width
-            && tile.y < image.height,
+        tile.x < image.width
+            && tile.y < image.height
+            && stride > 0
+            && values.len() == tile.width * tile.height * tile.channels,
         "invalid entropy tile output"
     );
     if image.kind == Kind::LinearDng {
         let w = tile.width.min(image.width - tile.x) * 3;
-        let h = tile.height.min(image.height - tile.y);
-        for y in 0..h {
-            let at = ((tile.y + y) * image.width + tile.x) * 3;
-            let src = &values[y * tile.width * 3..y * tile.width * 3 + w];
-            for (dst, src) in out[at..at + w].iter_mut().zip(src) {
-                *dst = *src as u16;
+        for (src, row) in values
+            .chunks_exact(tile.width * 3)
+            .zip(out.chunks_exact_mut(stride))
+        {
+            for (dst, value) in row[tile.x * 3..][..w].iter_mut().zip(src) {
+                *dst = (*value).into() as u16;
             }
         }
-        return Ok(());
-    }
-    for y in 0..tile.height {
-        for x in 0..tile.width {
-            if image.kind == Kind::Sony {
-                for c in 0..4 {
-                    let (gx, gy) = (tile.x + x * 2 + c % 2, tile.y + y * 2 + c / 2);
-                    if gx < image.width && gy < image.height {
-                        out[gy * image.width + gx] = values[(y * tile.width + x) * 4 + c] as u16;
-                    }
-                }
-            } else {
-                let (gx, gy) = (tile.x + x, tile.y + y);
-                if gx < image.width && gy < image.height {
-                    for c in 0..3 {
-                        out[(gy * image.width + gx) * 3 + c] =
-                            values[(y * tile.width + x) * 3 + c] as u16;
+    } else {
+        let w = (tile.width * 2).min(image.width - tile.x);
+        for (src, rows) in values
+            .chunks_exact(tile.width * 4)
+            .zip(out.chunks_mut(stride * 2))
+        {
+            for (dy, row) in rows.chunks_exact_mut(stride).enumerate() {
+                for (dst, pair) in row[tile.x..][..w].chunks_mut(2).zip(src.chunks_exact(4)) {
+                    dst[0] = pair[dy * 2].into() as u16;
+                    if dst.len() == 2 {
+                        dst[1] = pair[dy * 2 + 1].into() as u16;
                     }
                 }
             }
@@ -637,17 +694,55 @@ pub fn assemble(image: &Image, tile: &Tile, values: &[u32], out: &mut [u16]) -> 
     }
     Ok(())
 }
+
+pub fn assemble(image: &Image, tile: &Tile, values: &[u32], out: &mut [u16]) -> Result<()> {
+    ensure!(
+        out.len() == image.width * image.height * image.channels && tile.y < image.height,
+        "invalid entropy frame output"
+    );
+    place(
+        image,
+        tile,
+        values,
+        &mut out[tile.y * image.width * image.channels..],
+    )
+}
+
 pub fn decode_cpu(image: &Image, cancelled: &(dyn Fn() -> bool + Sync)) -> Result<Vec<u16>> {
     validate(image)?;
-    let mut tiles: Vec<Vec<u16>> = (0..image.tiles.len()).map(|_| Vec::new()).collect();
-    crate::raw_parallel::bands(&mut tiles, 1, 1, |i, row| {
-        row[0] = decode_tile(&image.tiles[i], cancelled)?;
-        Ok(())
-    })?;
     let mut output = vec![0u16; image.width * image.height * image.channels];
-    for (tile, values) in image.tiles.iter().zip(tiles) {
-        let values: Vec<_> = values.into_iter().map(u32::from).collect();
-        assemble(image, tile, &values, &mut output)?;
+    let scale = if image.kind == Kind::Sony { 2 } else { 1 };
+    let tw = image.tiles[0].width * scale;
+    let th = image.tiles[0].height * scale;
+    let nx = image.width.div_ceil(tw);
+    let stride = image.width * image.channels;
+    // Production TIFF tiles arrive in row-major order. Each worker owns a
+    // disjoint strip of final rows, so only one decoded tile per worker lives.
+    if image.tiles.len() == nx * image.height.div_ceil(th)
+        && image.tiles.iter().enumerate().all(|(i, t)| {
+            t.x == i % nx * tw
+                && t.y == i / nx * th
+                && t.width * scale == tw
+                && t.height * scale == th
+        })
+    {
+        crate::raw_parallel::bands(&mut output, stride, th, |y, band| {
+            let at = y / th * nx;
+            for tile in &image.tiles[at..at + nx] {
+                place(image, tile, &decode_tile(tile, cancelled)?, band)?;
+            }
+            Ok(())
+        })?;
+    } else {
+        for tile in &image.tiles {
+            ensure!(tile.y < image.height, "invalid tile row");
+            place(
+                image,
+                tile,
+                &decode_tile(tile, cancelled)?,
+                &mut output[tile.y * stride..],
+            )?;
+        }
     }
     Ok(output)
 }

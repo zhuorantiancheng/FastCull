@@ -21,6 +21,15 @@ const MAX_CURVE: usize = 65536;
 const MAX_MAP_CELLS: usize = 1_048_576;
 const PIXEL_CHUNK: usize = 8192;
 
+/// Cache eviction only needs to recognize our own file signature.
+pub fn has_signature(path: &Path) -> bool {
+    let mut header = [0u8; MAGIC.len()];
+    fs::File::open(path)
+        .and_then(|mut file| file.read_exact(&mut header))
+        .is_ok()
+        && &header == MAGIC
+}
+
 fn valid_pixels(pixels: &[[f32; 4]], width: usize) -> Result<()> {
     // Disjoint row validation lets large caches use all bounded RAW workers.
     let valid = |row: &[[f32; 4]]| {

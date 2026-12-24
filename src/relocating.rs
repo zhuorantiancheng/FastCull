@@ -99,7 +99,7 @@ pub fn prepare(paths: &[PathBuf], indices: &[usize], target: &Path) -> Result<Ve
     Ok(items)
 }
 
-fn ordinary_file(path: &Path) -> Result<bool> {
+pub(crate) fn ordinary_file(path: &Path) -> Result<bool> {
     let metadata = fs::symlink_metadata(path)?;
     #[cfg(windows)]
     {

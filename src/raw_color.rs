@@ -252,7 +252,26 @@ pub fn prepare_from_path(
     cancelled: &(dyn Fn() -> bool + Sync),
 ) -> Result<Frame> {
     let profile = find_profile_for_source(path, &source.make, &source.model, values)?;
-    prepare_shared(source, values, max_edge, profile, cancelled)
+    prepare_shared(
+        source,
+        values,
+        max_edge,
+        profile,
+        cancelled,
+        #[cfg(any(windows, target_os = "macos"))]
+        None,
+    )
+}
+#[cfg(any(windows, target_os = "macos"))]
+pub(crate) fn prepare_camera(
+    path: &std::path::Path,
+    source: std::sync::Arc<LinearDeveloped>,
+    values: &Values,
+    camera: &crate::raw_compute::CameraStripes,
+    cancelled: &(dyn Fn() -> bool + Sync),
+) -> Result<Frame> {
+    let profile = find_profile_for_source(path, &source.make, &source.model, values)?;
+    prepare_shared(source, values, 0, profile, cancelled, Some(camera))
 }
 pub fn requested_profile(values: &Values) -> &str {
     values
@@ -315,6 +334,8 @@ pub fn prepare_using_profile(
         max_edge,
         profile,
         cancelled,
+        #[cfg(any(windows, target_os = "macos"))]
+        None,
     )
 }
 fn prepare_shared(
@@ -323,6 +344,7 @@ fn prepare_shared(
     max_edge: u32,
     mut profile: Option<Profile>,
     cancelled: &(dyn Fn() -> bool + Sync),
+    #[cfg(any(windows, target_os = "macos"))] camera: Option<&crate::raw_compute::CameraStripes>,
 ) -> Result<Frame> {
     if let Some(profile) = &mut profile {
         // Normalize the two calibrations before interpolation; a relative
@@ -332,10 +354,22 @@ fn prepare_shared(
             normalized_color(profile.color[1])?,
         ];
     }
+    #[cfg(any(windows, target_os = "macos"))]
+    let packed = if let Some(camera) = camera {
+        ensure!(
+            camera.size == [source.width, source.height] && max_edge == 0 && source.rgb.is_empty(),
+            "GPU 相机图像尺寸不符"
+        );
+        true
+    } else {
+        false
+    };
+    #[cfg(not(any(windows, target_os = "macos")))]
+    let packed = false;
     ensure!(
         source.width > 0
             && source.height > 0
-            && source.width.checked_mul(source.height) == Some(source.rgb.len()),
+            && (packed || source.width.checked_mul(source.height) == Some(source.rgb.len())),
         "线性相机图像尺寸不符"
     );
     let name = requested_profile(values).to_string();
@@ -537,11 +571,13 @@ fn prepare_shared(
     let uvs = geometry.uvs(size, orientation);
     let sample_size = [source.width.min(128), source.height.min(128)];
     let mut samples = Vec::with_capacity(sample_size[0] * sample_size[1]);
-    for y in 0..sample_size[1] {
-        for x in 0..sample_size[0] {
-            let sx = (2 * x + 1) * source.width / (2 * sample_size[0]);
-            let sy = (2 * y + 1) * source.height / (2 * sample_size[1]);
-            samples.push(source.rgb[sy * source.width + sx]);
+    if !packed {
+        for y in 0..sample_size[1] {
+            for x in 0..sample_size[0] {
+                let sx = (2 * x + 1) * source.width / (2 * sample_size[0]);
+                let sy = (2 * y + 1) * source.height / (2 * sample_size[1]);
+                samples.push(source.rgb[sy * source.width + sx]);
+            }
         }
     }
     let grey = GreySampler {
@@ -611,23 +647,32 @@ fn prepare_shared(
         .as_ref()
         .map_or(1., |m| m.data.iter().map(|v| v[2]).fold(1_f32, f32::max));
     #[cfg(any(windows, target_os = "macos"))]
-    let resident = if max_edge == 0 && count <= 60_000_000 && hsm.is_none() {
-        crate::raw_compute::try_scene(
-            &camera_rgb,
-            width,
-            noise,
-            &crate::raw_compute::SceneParameters {
-                output,
-                uvs: uvs.map(|p| [p.x, p.y]),
-                matrix,
-                correction,
-                limit: 65504. / safe_scale,
-                direct,
-            },
-            cancelled,
-        )?
+    let (resident, grey) = if max_edge == 0 && count <= 60_000_000 && hsm.is_none() {
+        let params = crate::raw_compute::SceneParameters {
+            output,
+            uvs: uvs.map(|p| [p.x, p.y]),
+            matrix,
+            correction,
+            limit: 65504. / safe_scale,
+            direct,
+        };
+        if let Some(camera) = camera {
+            let mut scene = camera.scene(noise, &params, cancelled)?;
+            let samples = std::mem::take(&mut scene.camera_samples);
+            ensure!(
+                samples.len() == sample_size[0] * sample_size[1],
+                "灰点采样格无效"
+            );
+            (Some(scene), GreySampler { samples, ..grey })
+        } else {
+            (
+                crate::raw_compute::try_scene(&camera_rgb, width, noise, &params, cancelled)?,
+                grey,
+            )
+        }
     } else {
-        None
+        ensure!(!packed, "当前相机配置需要 CPU 图像");
+        (None, grey)
     };
     #[cfg(any(windows, target_os = "macos"))]
     let on_gpu = resident.is_some();

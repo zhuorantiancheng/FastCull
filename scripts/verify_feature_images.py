@@ -2,7 +2,7 @@
 from pathlib import Path
 from PIL import Image
 
-def verify(directory):
+def verify(directory, *, expect_exposure=True):
     directory=Path(directory)
     before=Image.open(directory/'05.png').convert('RGB')
     after=Image.open(directory/'06.png').convert('RGB')
@@ -36,14 +36,21 @@ def verify(directory):
         if old!=background and all(20 < v < 190 for v in old):
             errors.extend(abs(brighter(v)-n) for v,n in zip(old,new));lift.append(sum(new)-sum(old))
     mean=sum(errors)/len(errors) if errors else float('inf')
-    assert len(errors)>100 and mean<2.,f'Exposure GPU +1 EV mismatch: n={len(errors)}, error={mean:.3f}'
-    assert sum(lift)/len(lift)>10,'Exposure did not brighten the displayed image'
+    if expect_exposure:
+        assert len(errors)>100 and mean<2.,f'Exposure GPU +1 EV mismatch: n={len(errors)}, error={mean:.3f}'
+        assert sum(lift)/len(lift)>10,'Exposure did not brighten the displayed image'
+    else:
+        assert a == b, 'Unexpected exposure change without a catalog baseline'
     for name in ['08','09']:
         picture=Image.open(directory/f'{name}.png').convert('RGB')
         middle=(canvas_left+w)//2
         for left,right in [(canvas_left+8,middle-8),(middle+8,w-8)]:
             assert len(set(pixels(picture.crop((left,int(h*.2),right,min(int(h*.65),canvas_bottom-8))))))>1000,'One comparison canvas is missing'
-    return dict(width=w,height=h,photo_canvas_left=canvas_left,exposure_channel_samples=len(errors),exposure_mean_error=round(mean,3),both_comparison_canvases_visible=True)
+    return dict(width=w,height=h,photo_canvas_left=canvas_left,
+                exposure_expected=expect_exposure,
+                exposure_channel_samples=len(errors) if expect_exposure else len(a)*3,
+                exposure_mean_error=round(mean,3) if expect_exposure else 0.,
+                both_comparison_canvases_visible=True)
 
 if __name__=='__main__':
     import argparse,json

@@ -3,6 +3,8 @@ mod appearance;
 mod bridge_list;
 mod cache;
 mod crop_ui;
+#[cfg(any(windows, target_os = "macos"))]
+mod cull_raw;
 mod exposure;
 mod exposure_preview;
 mod filter_ui;
@@ -15,6 +17,7 @@ mod logger;
 #[cfg(target_os = "macos")]
 mod macos_color;
 mod move_jobs;
+mod photo_jobs;
 mod raw_editor;
 mod raw_gate;
 mod raw_histogram;
@@ -24,6 +27,7 @@ mod raw_view;
 mod raw_window;
 mod settings;
 mod ui;
+mod update;
 use anyhow::{Context, Result, ensure};
 use fastcull::{arw::ArwInfo, handoff, imaging, state, xmp};
 use std::{
@@ -83,6 +87,26 @@ fn files(args: &[std::ffi::OsString]) -> Result<Vec<PathBuf>> {
     );
     Ok(out)
 }
+fn export_preview(path: &Path, info: &ArwInfo, dest: &Path) -> Result<()> {
+    ensure!(!dest.exists(), "output already exists");
+    let bytes = if info.raw_size.is_some() {
+        fastcull::native_raw::preview_jpeg(path)?
+    } else {
+        ArwInfo::read_jpeg(path, &info.jpeg)?
+    };
+    ensure!(bytes.starts_with(&[0xff, 0xd8]), "no embedded JPEG preview");
+    let parent = dest
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    let mut temp = tempfile::Builder::new()
+        .prefix(".fastcull-preview-")
+        .tempfile_in(parent)?;
+    temp.write_all(&bytes)?;
+    temp.flush()?;
+    temp.persist_noclobber(dest)?;
+    Ok(())
+}
 fn run() -> Result<()> {
     let args: Vec<_> = std::env::args_os().skip(1).collect();
     let mode = args.first().and_then(|s| s.to_str()).unwrap_or("");
@@ -92,7 +116,7 @@ fn run() -> Result<()> {
     }
     if matches!(mode, "--help" | "-h") {
         println!(
-            "FastCull {} (Rust)\nfastcull <folder or ARW files...>\nfastcull --bridge-open <photo-list>\nfastcull --open <statefile> [--session <manifest> --session-id <ID>]\nfastcull --apply-state <statefile>\nfastcull --from-state <statefile>\nfastcull --sync-session <manifest> [after-revision]\nfastcull --read-folders <manifest>\nfastcull --read-sidecars <statefile>\nfastcull --inspect <ARW>\nfastcull --benchmark <ARW> [runs]\nfastcull --export-preview <ARW> <JPEG>",
+            "FastCull {} (Rust)\nfastcull <folder or photos...> (ARW, CR2, NEF, DNG, JPEG)\nfastcull --bridge-open <photo-list>\nfastcull --open <statefile> [--session <manifest> --session-id <ID>]\nfastcull --apply-state <statefile>\nfastcull --from-state <statefile>\nfastcull --sync-session <manifest> [after-revision]\nfastcull --read-folders <manifest>\nfastcull --read-sidecars <statefile>\nfastcull --inspect <photo>\nfastcull --benchmark <photo> [runs]\nfastcull --benchmark-sensor <photo> [runs]\nfastcull --export-preview <photo> <JPEG>",
             env!("CARGO_PKG_VERSION")
         );
         return Ok(());
@@ -281,7 +305,11 @@ fn run() -> Result<()> {
             }
         }
         "--inspect" | "--benchmark" | "--benchmark-sensor" | "--export-preview" => {
-            ensure!(args.len() >= 2, "expected ARW file");
+            ensure!(args.len() >= 2, "expected RAW or JPEG file");
+            ensure!(
+                args.len() <= if mode == "--inspect" { 2 } else { 3 },
+                "unexpected photo arguments"
+            );
             let path = Path::new(&args[1]);
             let info = ArwInfo::read(path)?;
             if let Some((width, height)) = info.raw_size {
@@ -297,18 +325,7 @@ fn run() -> Result<()> {
             }
             if mode == "--export-preview" {
                 ensure!(args.len() == 3, "expected output JPEG path");
-                let dest = Path::new(&args[2]);
-                ensure!(!dest.exists(), "output already exists");
-                let mut f = std::fs::OpenOptions::new()
-                    .write(true)
-                    .create_new(true)
-                    .open(dest)?;
-                let bytes = if info.raw_size.is_some() {
-                    fastcull::native_raw::preview_jpeg(path)?
-                } else {
-                    ArwInfo::read_jpeg(path, &info.jpeg)?
-                };
-                f.write_all(&bytes)?;
+                export_preview(path, &info, Path::new(&args[2]))?;
             }
             if mode == "--benchmark" || mode == "--benchmark-sensor" {
                 let runs = args
@@ -344,7 +361,8 @@ fn run() -> Result<()> {
 fn main() {
     // Do not call console APIs before entry timing. Rust handles Unicode console
     // output itself; LR's redirected stdout is already a UTF-8 byte stream.
-    let entered = std::time::SystemTime::now()
+    let started = std::time::SystemTime::now();
+    let entered = started
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap_or_default()
         .as_millis();
@@ -384,6 +402,10 @@ fn main() {
         }
         std::process::exit(1);
     }
+    if let Err(e) = update::install_on_success(started) {
+        log::error!("update: {e:#}");
+        show_error(&format!("更新未完成：{e:#}"));
+    }
 }
 fn show_error(message: &str) {
     if std::env::var_os("FASTCULL_SMOKE_DIR").is_some() {
@@ -421,6 +443,24 @@ fn show_error(message: &str) {
 #[cfg(test)]
 mod input_tests {
     use super::*;
+    #[test]
+    fn preview_export_rejects_truncation_and_never_clobbers_a_destination() {
+        let dir = tempfile::tempdir().unwrap();
+        let source = dir.path().join("中文 + 空格.jpg");
+        let dest = dir.path().join("预览.jpg");
+        let original = [0xff, 0xd8, 0xff, 0xd9];
+        std::fs::write(&source, original).unwrap();
+        let info = ArwInfo::read(&source).unwrap();
+        std::fs::write(&source, [0xff, 0xd8]).unwrap();
+        assert!(export_preview(&source, &info, &dest).is_err());
+        assert!(!dest.exists());
+        std::fs::write(&source, original).unwrap();
+        std::fs::write(&dest, b"keep").unwrap();
+        assert!(export_preview(&source, &info, &dest).is_err());
+        assert_eq!(std::fs::read(&dest).unwrap(), b"keep");
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 2);
+        assert_eq!(std::fs::read(&source).unwrap(), original);
+    }
     #[test]
     fn mixed_cli_selection_ignores_unsupported_files_and_keeps_arw_order() {
         let dir = tempfile::tempdir().unwrap();

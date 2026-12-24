@@ -2,6 +2,20 @@ use super::*;
 use crate::raw_preview::{HsvLookup, evaluate_scene};
 
 #[test]
+fn panorama_extent_keeps_all_pixels_and_rejects_overflow() {
+    use crate::raw_preview::texture_extent;
+    for size in [[17589, 5633], [5633, 17589], [16385, 1], [1, 16385]] {
+        let [w, h] = texture_extent(size, 16384).unwrap();
+        assert!(w <= 16384 && h <= 16384);
+        assert!((h - 1) * w < size[0] * size[1] && w * h >= size[0] * size[1]);
+    }
+    assert_eq!(texture_extent([128, 64], 128), Some([128, 64]));
+    for size in [[0, 1], [1, 0], [usize::MAX, 2], [60000, 60000], [257, 64]] {
+        assert_eq!(texture_extent(size, 128), None);
+    }
+}
+
+#[test]
 fn resident_crops_validate_the_actual_two_dimensional_sample_shape() {
     let limits = wgpu::Limits::default();
     for size in [[7, 11], [127, 127], [1, 1600], [1600, 1], [6192, 4128]] {
@@ -287,6 +301,10 @@ fn native_gpu_pixels_match_cpu_scene_and_jpeg_reference() {
             basic: [0.2, -0.35, 0.25, 0.15, -0.1, 1., -1.],
             ..Default::default()
         });
+        settings.push(Settings {
+            basic: [0., 0., 0., 0., 0., 1., 1.],
+            ..Default::default()
+        });
         for exposure in [0.5, 1., 2., 3., 5.] {
             for (highlights, whites) in [(0., 0.), (-0.7, -0.3), (0.5, 1.)] {
                 settings.push(Settings {
@@ -379,6 +397,30 @@ fn native_gpu_pixels_match_cpu_scene_and_jpeg_reference() {
         .collect();
     let recipe = Recipe::default();
     let image = upload_image(&device, &queue, [64, 1], &jpeg, &recipe).unwrap();
+    // Use a small, non-integral number of packed rows with conspicuous
+    // padding. Both sampling paths must interpolate over logical neighbors.
+    let mut padded = jpeg.clone();
+    padded.resize(70, [1., 0., 1., 1.]);
+    let packed = upload_image(&device, &queue, [10, 7], &padded, &recipe).unwrap();
+    for scene in [false, true] {
+        for coords in [uvs, uvs.map(|p| egui::pos2(0.91 - p.x * 0.77, p.y))] {
+            let mut params = parameters(
+                rect,
+                rect,
+                coords,
+                Settings::default(),
+                &recipe,
+                scene,
+                false,
+            );
+            let expected = render(&device, &queue, &pipelines, &image, params, scene);
+            params[10] = [64., 1., 0., 0.];
+            assert_eq!(
+                render(&device, &queue, &pipelines, &packed, params, scene),
+                expected
+            );
+        }
+    }
     for exposure in [-2., -1. / 3., 0., 1. / 3., 1., 2.] {
         let s = Settings {
             exposure,
@@ -436,6 +478,55 @@ fn native_gpu_pixels_match_cpu_scene_and_jpeg_reference() {
     // Metal can expose an sRGB render target. The shader must compensate for
     // hardware encoding so the result stays identical to an Unorm drawable.
     let srgb = Pipelines::new(&device, wgpu::TextureFormat::Rgba8UnormSrgb);
+    // A shallow, edited gray ramp spans less than one 8-bit code. The
+    // spatial mean must still resolve sub-code steps, without colored noise
+    // or temporal flicker. Test the final quantizer on both target types.
+    for pipeline in [&pipelines, &srgb] {
+        let settings = Settings {
+            exposure: 1.,
+            ..Default::default()
+        };
+        let params = parameters(
+            rect,
+            rect,
+            uvs,
+            settings,
+            &recipe,
+            true,
+            pipeline.srgb_target,
+        );
+        let mut previous = 0.;
+        for step in 1..=3 {
+            let target = 112. + step as f32 * 0.25;
+            let v = crate::raw_preview::decode(target / 255.) / 2.;
+            let patch =
+                upload_image(&device, &queue, [64, 1], &[[v, v, v, 1.]; 64], &recipe).unwrap();
+            let pixels = render(&device, &queue, pipeline, &patch, params, true);
+            assert_eq!(
+                pixels,
+                render(&device, &queue, pipeline, &patch, params, true)
+            );
+            let mean = pixels
+                .chunks_exact(4)
+                .map(|p| {
+                    assert!(
+                        p[0] == p[1] && p[1] == p[2] && p[3] == 255 && (112..=113).contains(&p[0])
+                    );
+                    p[0] as f32
+                })
+                .sum::<f32>()
+                / 64.;
+            println!(
+                "sub-code gradient: sRGB={} target={target} mean={mean}",
+                pipeline.srgb_target
+            );
+            assert!(
+                (mean - target).abs() < 0.12 && mean > previous,
+                "banded gray ramp {mean} vs {target}"
+            );
+            previous = mean;
+        }
+    }
     let result = render(
         &device,
         &queue,

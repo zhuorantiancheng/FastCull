@@ -44,6 +44,24 @@ fn main() -> anyhow::Result<()> {
         ));
         fastcull::raw_compute::install(device, queue);
     }
+    // Same full-resolution entry as the loupe, including the embedded
+    // preview policy. No orientation copy, window or display upload.
+    if args.first().is_some_and(|v| v == "--loupe") {
+        ensure!(args.len() >= 2, "[--gpu] --loupe FILE ...");
+        use sha2::{Digest, Sha256};
+        for file in &args[1..] {
+            let start = std::time::Instant::now();
+            let (_, pixels) = fastcull::imaging::decode_sensor(std::path::Path::new(file), true)?;
+            let ms = start.elapsed().as_secs_f64() * 1000.;
+            println!(
+                "loupe={}x{} ms={ms:.3} rgba={:x}",
+                pixels.width,
+                pixels.height,
+                Sha256::digest(&pixels.rgba)
+            );
+        }
+        return Ok(());
+    }
     if args.as_slice() == ["--self-test"] {
         let gpu = gpu_context.context("--gpu required")?;
         let table: Vec<_> = (0..65536)
@@ -56,7 +74,7 @@ fn main() -> anyhow::Result<()> {
                 }
             })
             .collect();
-        for (w, h) in [(32, 32), (301, 145)] {
+        for (w, h) in [(32, 32), (301, 145), (301, 769)] {
             for byte in [0x94u32, 0x16, 0x61, 0x49] {
                 let filters = byte * 0x01010101;
                 let expected = vec![[12000, 16000, 9000, 0]; w * h];

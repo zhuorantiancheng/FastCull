@@ -360,7 +360,7 @@ type XmlFrame = (HashMap<String, String>, Option<(&'static str, usize)>, bool);
 fn legacy_schema(name: &str) -> Option<(&'static str, &'static str)> {
     match name {
         "xmp:Rating" | "xmp:Label" => Some(("xmp", XMP)),
-        "sr:Flag" => Some(("sr", SR)),
+        "sr:Flag" | "sr:RatingBeforeReject" => Some(("sr", SR)),
         "tiff:Orientation" => Some(("tiff", TIFF)),
         _ => None,
     }
@@ -375,6 +375,7 @@ fn field(name: &str, ns: &HashMap<String, String>, attribute: bool) -> Option<&'
         (XMP, "Rating") => Some("xmp:Rating"),
         (XMP, "Label") => Some("xmp:Label"),
         (SR, "Flag") => Some("sr:Flag"),
+        (SR, "RatingBeforeReject") => Some("sr:RatingBeforeReject"),
         (TIFF, "Orientation") => Some("tiff:Orientation"),
         (CRS, "Exposure2012") => Some("crs:Exposure2012"),
         (CRS, "Exposure") => Some("crs:Exposure"),
@@ -572,6 +573,11 @@ pub fn packet(raw: &Path) -> Result<Option<String>> {
     })
 }
 pub fn read(raw: &Path) -> Result<Values> {
+    read_with_packet(raw).map(|(values, _)| values)
+}
+/// Return the exact packet these values were parsed from. A later save must
+/// compare against that same snapshot, even if another editor is writing.
+pub fn read_with_packet(raw: &Path) -> Result<(Values, Option<String>)> {
     let text = packet(raw)?;
     let mut values = text
         .as_deref()
@@ -582,7 +588,14 @@ pub fn read(raw: &Path) -> Result<Values> {
     if values.rating.is_none() {
         values.rating = crate::camera_rating::read(raw);
     }
-    Ok(values)
+    Ok((values, text))
+}
+fn stars(value: Option<&str>) -> Option<u8> {
+    let value = value?.parse::<f64>().ok()?;
+    ((0. ..=5.).contains(&value) && value.fract() == 0.).then_some(value as u8)
+}
+fn rejected_rating(value: Option<&str>) -> bool {
+    value.and_then(|v| v.parse::<f64>().ok()) == Some(-1.)
 }
 /// Read a packet in memory without applying camera-file metadata fallbacks.
 pub fn parse_values(text: &str) -> Result<Values> {
@@ -669,6 +682,8 @@ pub fn parse_values(text: &str) -> Result<Values> {
             basic.set(control, value);
         }
     }
+    let rating = get("xmp:Rating")?;
+    let rejected = rejected_rating(rating.as_deref());
     Ok(Values {
         crop,
         white_balance,
@@ -690,11 +705,17 @@ pub fn parse_values(text: &str) -> Result<Values> {
                 Ok(v)
             })
             .transpose()?,
-        rating: get("xmp:Rating")?
-            .and_then(|v| v.parse::<u8>().ok())
-            .filter(|v| *v <= 5),
+        rating: if rejected {
+            stars(get("sr:RatingBeforeReject")?.as_deref())
+        } else {
+            stars(rating.as_deref())
+        },
         label: get("xmp:Label")?,
-        flag: get("sr:Flag")?,
+        flag: if rejected {
+            Some("reject".into())
+        } else {
+            get("sr:Flag")?
+        },
         orientation: get("tiff:Orientation")?
             .and_then(|v| v.parse().ok())
             .filter(|v| (1..=8).contains(v)),
@@ -847,11 +868,14 @@ fn select_profile(text: &str, name: &str) -> Result<String> {
     Ok(output)
 }
 pub fn patch(text: &str, updates: &Updates) -> Result<String> {
+    patch_for_photo(text, updates, None)
+}
+fn patch_for_photo(text: &str, updates: &Updates, photo: Option<&Path>) -> Result<String> {
     if let Some(name) = &updates.camera_profile {
         let mut remaining = updates.clone();
         remaining.camera_profile = None;
         let repaired = patch(text, &Updates::default())?;
-        return patch(&select_profile(&repaired, name)?, &remaining);
+        return patch_for_photo(&select_profile(&repaired, name)?, &remaining, photo);
     }
     ensure!(updates.crop.is_none_or(|c| c.valid()), "invalid crop");
     ensure!(updates.basic.valid(), "basic adjustment outside -100..100");
@@ -889,6 +913,42 @@ pub fn patch(text: &str, updates: &Updates) -> Result<String> {
         None
     };
     let mut entries = updates.entries();
+    if updates.flag.is_some() || updates.rating.is_some() {
+        let rating = scalar_value(text, &doc, "xmp:Rating")?;
+        let was_rejected = rejected_rating(rating.as_deref());
+        let is_rejected = updates
+            .flag
+            .as_deref()
+            .map_or(was_rejected, |flag| flag == "reject");
+        if was_rejected || is_rejected {
+            let prior = if was_rejected {
+                let prior = scalar_value(text, &doc, "sr:RatingBeforeReject")?;
+                stars(prior.as_deref())
+            } else {
+                stars(rating.as_deref())
+            };
+            let rating = updates
+                .rating
+                .or(prior)
+                .or_else(|| photo.and_then(crate::camera_rating::read))
+                .unwrap_or(0)
+                .to_string();
+            entries.retain(|(key, _)| *key != "xmp:Rating");
+            if is_rejected {
+                // Bridge uses the rating slot for rejection. Keep our star
+                // rating separately until the reject flag is cleared.
+                entries.retain(|(key, _)| *key != "sr:Flag");
+                entries.push(("sr:Flag", String::new()));
+                entries.push(("sr:RatingBeforeReject", rating));
+                entries.push(("xmp:Rating", "-1".into()));
+            } else {
+                entries.push(("xmp:Rating", rating));
+                if doc.spans.contains_key("sr:RatingBeforeReject") {
+                    entries.push(("sr:RatingBeforeReject", String::new()));
+                }
+            }
+        }
+    }
     if let Some(kind) = exposure {
         for (key, _) in &mut entries {
             if *key == "crs:Exposure2012" {
@@ -972,6 +1032,8 @@ pub fn write(raw: &Path, updates: &Updates) -> Result<bool> {
     }
     let path = raw.with_extension("xmp");
     let jpeg = crate::formats::is_jpeg(raw);
+    let dng = crate::formats::is_dng(raw);
+    let grading = updates.flag.is_some() || updates.rating.is_some();
     let original = if jpeg {
         crate::jpeg::read_packet(raw)?
     } else {
@@ -984,20 +1046,34 @@ pub fn write(raw: &Path, updates: &Updates) -> Result<bool> {
     // Seed a new DNG sidecar from embedded XMP so rating edits also preserve
     // existing crop/exposure/develop settings. Keep `original` as the on-disk
     // sidecar snapshot for the concurrent-write check below.
-    let embedded = if !jpeg && original.is_none() && crate::formats::is_dng(raw) {
+    let embedded = if dng && (original.is_none() || grading) {
         crate::dng::read_xmp(raw)?
     } else {
         None
     };
     let template = template();
-    let out = patch(
-        original
-            .as_deref()
-            .or(embedded.as_deref())
-            .unwrap_or(&template),
-        updates,
-    )?;
-    if original.as_ref() == Some(&out) {
+    let base = original
+        .as_deref()
+        .or(embedded.as_deref())
+        .unwrap_or(&template);
+    let out = patch_for_photo(base, updates, Some(raw))?;
+    let dng_out = if dng && grading {
+        dng_rejection_packet(base, &out, embedded.as_deref(), original.is_some(), updates)?
+    } else {
+        None
+    };
+    if dng && original.is_none() && embedded.as_ref() == Some(&out) {
+        return Ok(false);
+    }
+    if original.is_none()
+        && let Some(dng_out) = dng_out.as_deref()
+    {
+        ensure!(!path.try_exists()?, "DNG sidecar appeared while saving");
+        crate::dng::write_xmp_if_unchanged(raw, embedded.as_deref(), dng_out)?;
+        return Ok(true);
+    }
+    let wrote = original.as_ref() != Some(&out);
+    if !wrote && dng_out.is_none() {
         return Ok(false);
     }
     if jpeg {
@@ -1010,24 +1086,77 @@ pub fn write(raw: &Path, updates: &Updates) -> Result<bool> {
         log::info!("saved embedded JPEG XMP {} {:?}", raw.display(), updates);
         return Ok(true);
     }
-    let parent = path
-        .parent()
-        .filter(|p| !p.as_os_str().is_empty())
-        .unwrap_or(Path::new("."));
-    let mut tmp = tempfile::Builder::new()
-        .prefix(".fastcull-")
-        .suffix(".tmp")
-        .tempfile_in(parent)?;
-    tmp.write_all(out.as_bytes())?;
-    tmp.as_file().sync_all()?;
-    // Detect intervening external writes before committing our replacement.
-    ensure!(
-        fs::read_to_string(&path).ok() == original,
-        "XMP changed while saving; retry after LR finishes"
-    );
-    tmp.persist(&path).map_err(|e| e.error)?;
-    log::info!("saved {} {:?}", path.display(), updates);
+    if wrote {
+        let parent = path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or(Path::new("."));
+        let mut tmp = tempfile::Builder::new()
+            .prefix(".fastcull-")
+            .suffix(".tmp")
+            .tempfile_in(parent)?;
+        tmp.write_all(out.as_bytes())?;
+        tmp.as_file().sync_all()?;
+        // Detect intervening external writes before committing our replacement.
+        ensure!(
+            fs::read_to_string(&path).ok() == original,
+            "XMP changed while saving; retry after LR finishes"
+        );
+        tmp.persist(&path).map_err(|e| e.error)?;
+        log::info!("saved {} {:?}", path.display(), updates);
+    }
+    if let Some(dng_out) = dng_out {
+        crate::dng::write_xmp_if_unchanged(raw, embedded.as_deref(), &dng_out)
+            .context("DNG sidecar saved but embedded rejection could not be synced; retry")?;
+    }
     Ok(true)
+}
+
+fn dng_rejection_packet(
+    base: &str,
+    out: &str,
+    embedded: Option<&str>,
+    has_sidecar: bool,
+    updates: &Updates,
+) -> Result<Option<String>> {
+    let rating = |text: &str| scalar_value(text, &document(text)?, "xmp:Rating");
+    let original_rating = rating(base)?;
+    let new_doc = document(out)?;
+    let new_rating = scalar_value(out, &new_doc, "xmp:Rating")?;
+    let rejected = rejected_rating(new_rating.as_deref());
+    let was_rejected = rejected_rating(original_rating.as_deref());
+    if !has_sidecar {
+        return Ok(((rejected || was_rejected) && embedded != Some(out)).then(|| out.to_owned()));
+    }
+
+    let template = template();
+    let inside = embedded.unwrap_or(&template);
+    // Include an embedded rejection left by a partial save, so a retry can
+    // finish the operation even if the sidecar already contains the new state.
+    let needs_sync = rejected
+        || was_rejected
+        || (updates.flag.is_some() && rejected_rating(rating(inside)?.as_deref()));
+    if !needs_sync {
+        return Ok(None);
+    }
+    let saved = scalar_value(out, &new_doc, "sr:RatingBeforeReject")?;
+    let inside_out = patch(
+        inside,
+        &Updates {
+            rating: if rejected {
+                stars(saved.as_deref())
+            } else {
+                stars(new_rating.as_deref())
+            },
+            flag: Some(if rejected {
+                "reject".into()
+            } else {
+                scalar_value(out, &new_doc, "sr:Flag")?.unwrap_or_default()
+            }),
+            ..Default::default()
+        },
+    )?;
+    Ok((inside_out != inside).then_some(inside_out))
 }
 
 const XML: &str = "http://www.w3.org/XML/1998/namespace";

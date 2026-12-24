@@ -25,7 +25,7 @@ pub struct ArwInfo {
     pub jpeg: JpegRef,
     pub preview: JpegRef,
     pub thumbnail: JpegRef,
-    /// Bounded, uncompressed RGB8 DNG thumbnail, in sensor orientation.
+    /// Bounded, uncompressed RGB8 TIFF thumbnail, in sensor orientation.
     pub bitmap_thumbnail: Option<BitmapRef>,
     /// A rendered RGB JPEG XL DNG preview, separate from camera-space RAW tiles.
     pub jxl_preview: bool,
@@ -101,6 +101,24 @@ impl Tiff<'_> {
     }
 }
 impl ArwInfo {
+    pub fn has_fast_thumb(&self) -> bool {
+        self.bitmap_thumbnail.is_some()
+            || (self.thumbnail.len > 0 && self.thumbnail.offset != self.preview.offset)
+    }
+    /// Only a reduced, aspect-checked camera JPEG may supplement LibRaw.
+    pub fn native_fit_edge(&self, path: &Path) -> Option<u32> {
+        if self.raw_size.is_none() || self.preview.len == 0 {
+            return None;
+        }
+        let (w, h) = crate::jpeg::dimensions(
+            &mut File::open(path).ok()?,
+            self.preview.offset,
+            self.preview.len,
+        )
+        .ok()?;
+        Some(w.max(h))
+    }
+
     pub fn read(path: &Path) -> Result<Self> {
         if crate::formats::is_jpeg(path) {
             return Self::read_jpeg_info(path);
@@ -116,7 +134,10 @@ impl ArwInfo {
                 .extension()
                 .is_some_and(|e| e.eq_ignore_ascii_case("arw"))
         {
-            return crate::native_raw::read(path);
+            let mut info = crate::native_raw::read(path)?;
+            // Failure to read an optional icon must not hide a valid RAW.
+            let _ = crate::dng::camera_previews(path, &mut info);
+            return Ok(info);
         }
         let mut file = File::open(path).with_context(|| format!("open {}", path.display()))?;
         let size = file.metadata()?.len();
@@ -151,10 +172,11 @@ impl ArwInfo {
             offset: 0,
             len: size,
         };
-        let mut info = header
+        let exif = header
             .app1
             .iter()
-            .find(|s| s.payload.starts_with(b"Exif\0\0"))
+            .find(|s| s.payload.starts_with(b"Exif\0\0"));
+        let mut info = exif
             .and_then(|s| Self::parse_tiff(&s.payload[6..], size, Some(whole.clone())).ok())
             .unwrap_or_else(|| Self {
                 jpeg: whole.clone(),
@@ -170,7 +192,23 @@ impl ArwInfo {
             });
         info.jpeg = whole.clone();
         info.preview = whole.clone();
-        info.thumbnail = whole;
+        // An EXIF thumbnail's TIFF offset is relative to the APP1 payload.
+        // Never follow that offset into the main JPEG or a later segment.
+        let icon = &info.thumbnail;
+        info.thumbnail = exif
+            .and_then(|s| {
+                let base = s.end - s.payload.len() as u64 + 6;
+                let offset = base.checked_add(icon.offset)?;
+                if icon.offset < 8 || offset.checked_add(icon.len)? > s.end {
+                    return None;
+                }
+                let (w, h) = crate::jpeg::dimensions(&mut file, offset, icon.len).ok()?;
+                (w.max(h) <= 512).then_some(JpegRef {
+                    offset,
+                    len: icon.len,
+                })
+            })
+            .unwrap_or(whole);
         // JPEG SOF describes the actual image; EXIF dimensions can be stale.
         info.image_size = crate::jpeg::dimensions(&mut file, 0, size).ok();
         Ok(info)

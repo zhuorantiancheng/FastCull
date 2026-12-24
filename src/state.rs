@@ -86,8 +86,9 @@ pub fn apply_one(item: &Item) -> Result<bool> {
     if item.updates.empty() {
         return Ok(false);
     }
-    let has_metadata = if crate::formats::is_jpeg(&item.path) {
-        crate::jpeg::read_packet(&item.path)?.is_some()
+    let has_metadata = if crate::formats::is_jpeg(&item.path) || crate::formats::is_dng(&item.path)
+    {
+        xmp::packet(&item.path)?.is_some()
     } else {
         item.path.with_extension("xmp").exists()
     };

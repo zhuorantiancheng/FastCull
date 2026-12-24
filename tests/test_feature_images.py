@@ -42,3 +42,13 @@ class NativePixelTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as name:
             root=Path(name);self.fixture(root,second=False)
             with self.assertRaisesRegex(AssertionError,'comparison canvas'): module.verify(root)
+
+    def test_missing_develop_mailbox_requires_an_unchanged_photo(self):
+        with tempfile.TemporaryDirectory() as name:
+            root=Path(name);self.fixture(root)
+            with self.assertRaisesRegex(AssertionError,'Unexpected exposure'):
+                module.verify(root, expect_exposure=False)
+            (root/'06.png').write_bytes((root/'05.png').read_bytes())
+            self.assertFalse(module.verify(root, expect_exposure=False)['exposure_expected'])
+            with self.assertRaisesRegex(AssertionError,'Exposure GPU'):
+                module.verify(root)

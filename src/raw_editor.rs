@@ -1,5 +1,5 @@
 //! On-demand Local RAW workspace. Only the newest preview is queued; saves are
-//! explicit, asynchronous and never discarded. Normal culling never starts it.
+//! explicit, asynchronous and never discarded. Speculative scenes are read-only.
 use anyhow::{Context, Result, ensure};
 use eframe::egui::{self, Color32, TextureHandle, Vec2};
 use fastcull::{
@@ -21,6 +21,12 @@ use std::{
     time::{Duration, Instant, SystemTime},
 };
 
+#[path = "raw_prime.rs"]
+mod prime;
+pub use prime::Prime;
+#[cfg(any(windows, target_os = "macos"))]
+pub(crate) use prime::initial_packet;
+
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 struct Stamp {
     len: u64,
@@ -35,7 +41,7 @@ fn stamp(path: &Path) -> Result<Stamp> {
 }
 pub fn supported(path: &Path) -> bool {
     path.extension().is_some_and(|e| {
-        ["arw", "nef", "dng"]
+        ["arw", "nef", "cr2", "dng"]
             .iter()
             .any(|v| e.eq_ignore_ascii_case(v))
     })
@@ -46,8 +52,19 @@ fn cache_directory() -> PathBuf {
         .unwrap_or_else(|| platform::data_directory().join("raw-editor/scene-cache-v1"))
 }
 const PREVIEW_MARKER: &str = "FastCull RAW preview cache v1\n";
+fn is_preview_cache(directory: &Path) -> bool {
+    let marker = directory.join(".fastcull-previews");
+    fs::symlink_metadata(directory).is_ok_and(|m| m.is_dir() && !is_link(&m))
+        && fs::symlink_metadata(&marker)
+            .is_ok_and(|m| m.is_file() && !is_link(&m) && m.len() == PREVIEW_MARKER.len() as u64)
+        && fs::read_to_string(marker).ok().as_deref() == Some(PREVIEW_MARKER)
+}
 fn prepare_preview_cache(directory: &Path) -> Result<()> {
     fs::create_dir_all(directory)?;
+    ensure!(
+        !is_link(&fs::symlink_metadata(directory)?),
+        "预览缓存不能使用链接目录"
+    );
     if fs::read_dir(directory)?.next().is_none() {
         use std::io::Write;
         let marker = directory.join(".fastcull-previews");
@@ -59,6 +76,7 @@ fn prepare_preview_cache(directory: &Path) -> Result<()> {
             file.write_all(PREVIEW_MARKER.as_bytes())?;
         }
     }
+    ensure!(is_preview_cache(directory), "未识别的缓存目录，跳过写入");
     Ok(())
 }
 fn cache_file(path: &Path, source: &Stamp, packet: &str, edge: u32, nonce: u64) -> PathBuf {
@@ -75,14 +93,33 @@ fn cache_file(path: &Path, source: &Stamp, packet: &str, edge: u32, nonce: u64) 
         .hash(&mut h);
     cache_directory().join(format!("{:016x}.fcr", h.finish()))
 }
-/// Only our hashed preview PNGs are eligible. Never follow links or recurse into
+fn owned_preview(path: &Path) -> bool {
+    if path.extension().is_some_and(|ext| ext == "png") {
+        let mut magic = [0u8; 8];
+        fs::File::open(path)
+            .and_then(|mut file| file.read_exact(&mut magic))
+            .is_ok()
+            && &magic == b"\x89PNG\r\n\x1a\n"
+    } else {
+        fastcull::raw_float_cache::has_signature(path)
+    }
+}
+fn cache_preview(path: &Path, frame: &fastcull::raw_color::Frame) -> Result<()> {
+    prepare_preview_cache(path.parent().context("缓存目录缺失")?)?;
+    match fs::symlink_metadata(path) {
+        Ok(m) => ensure!(
+            m.is_file() && !is_link(&m) && owned_preview(path),
+            "缓存文件名冲突，已跳过"
+        ),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(e.into()),
+    }
+    fastcull::raw_float_cache::write(path, frame)
+}
+/// Only our hashed preview files are eligible. Never follow links or recurse into
 /// Photoshop work copies, Lightroom exports or the user's photo directories.
-fn trim_previews(directory: &Path, keep: &Path) {
-    if fs::read_to_string(directory.join(".fastcull-previews"))
-        .ok()
-        .as_deref()
-        != Some(PREVIEW_MARKER)
-    {
+fn trim_previews(directory: &Path, keep: Option<&Path>) {
+    if !is_preview_cache(directory) {
         return;
     }
     let Ok(entries) = fs::read_dir(directory) else {
@@ -111,14 +148,19 @@ fn trim_previews(directory: &Path, keep: &Path) {
             ));
         }
     }
+    const LIMIT: u64 = 256 * 1024 * 1024;
+    if files.len() <= 64 && files.iter().map(|entry| entry.2).sum::<u64>() <= LIMIT {
+        return;
+    }
+    files.retain(|(_, path, _)| owned_preview(path));
     files.sort_by_key(|entry| entry.0);
     let mut bytes: u64 = files.iter().map(|entry| entry.2).sum();
     let mut count = files.len();
     for (_, path, len) in files {
-        if count <= 64 && bytes <= 1_073_741_824 {
+        if count <= 64 && bytes <= LIMIT {
             break;
         }
-        if path != keep && fs::remove_file(path).is_ok() {
+        if keep != Some(path.as_path()) && fs::remove_file(path).is_ok() {
             bytes = bytes.saturating_sub(len);
             count -= 1;
         }
@@ -195,7 +237,77 @@ enum Event {
     },
     Prepared(Result<(PathBuf, String, Values), String>),
 }
-fn prepare_catalog(job: &PrepareJob, stop: &AtomicBool) -> Result<(PathBuf, String, Values)> {
+/// A simple ORIGINAL export is reusable only for this editor's lifetime. Leave
+/// directories containing masks, extra resources or external edits untouched.
+#[derive(PartialEq, Eq)]
+struct CatalogExport {
+    raw: PathBuf,
+    files: Vec<(PathBuf, Stamp)>,
+}
+impl CatalogExport {
+    fn snapshot(raw: &Path) -> Option<Vec<(PathBuf, Stamp)>> {
+        let directory = raw.parent()?;
+        let root = directory.parent()?;
+        if root.file_name()? != "raw-cache"
+            || !directory.file_name()?.to_str()?.starts_with("lr-")
+            || [root, directory]
+                .into_iter()
+                .any(|dir| !fs::symlink_metadata(dir).is_ok_and(|m| m.is_dir() && !is_link(&m)))
+        {
+            return None;
+        }
+        let marker = directory.join(".fastcull-adobe-export");
+        let sidecar = raw.with_extension("xmp");
+        let mut files = vec![];
+        for entry in fs::read_dir(directory).ok()? {
+            let path = entry.ok()?.path();
+            let metadata = fs::symlink_metadata(&path).ok()?;
+            if !metadata.is_file()
+                || is_link(&metadata)
+                || !(path == raw || path == sidecar || (path == marker && metadata.len() == 0))
+            {
+                return None;
+            }
+            files.push((path.clone(), stamp(&path).ok()?));
+        }
+        if !files.iter().any(|(p, _)| p == raw) || !files.iter().any(|(p, _)| p == &marker) {
+            return None;
+        }
+        files.sort_by_key(|(path, _)| (path == &marker, path != raw));
+        Some(files)
+    }
+    fn track(raw: &Path, original: &Path) -> Option<Self> {
+        if raw.canonicalize().ok()? == original.canonicalize().ok()? {
+            return None;
+        }
+        Some(Self {
+            raw: raw.to_owned(),
+            files: Self::snapshot(raw)?,
+        })
+    }
+}
+impl Drop for CatalogExport {
+    fn drop(&mut self) {
+        if Self::snapshot(&self.raw).as_ref() != Some(&self.files) {
+            return;
+        }
+        for (file, _) in &self.files {
+            if let Err(e) = fs::remove_file(file) {
+                log::warn!("LR 临时导出未能回收：{e}");
+                return;
+            }
+        }
+        if let Some(parent) = self.raw.parent() {
+            let _ = fs::remove_dir(parent);
+        }
+    }
+}
+
+fn prepare_catalog(
+    job: &PrepareJob,
+    stop: &AtomicBool,
+    owned: &mut Option<CatalogExport>,
+) -> Result<(PathBuf, String, Values)> {
     let _mailbox_guard = crate::raw_gate::acquire(&job.mailbox, stop)?;
     use std::io::Write;
     let parent = job.mailbox.parent().context("LR 会话目录缺失")?;
@@ -208,6 +320,12 @@ fn prepare_catalog(job: &PrepareJob, stop: &AtomicBool) -> Result<(PathBuf, Stri
         .duration_since(SystemTime::UNIX_EPOCH)?
         .as_nanos();
     let target = cache.join(format!("lr-{}-{nonce}", job.id));
+    ensure!(
+        target.parent() == Some(cache.as_path())
+            && fs::symlink_metadata(&target)
+                .is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound),
+        "LR 显影导出目录无效或已存在"
+    );
     let response = job.mailbox.with_extension("raw-result");
     match fs::remove_file(&response) {
         Ok(()) => {}
@@ -253,8 +371,9 @@ fn prepare_catalog(job: &PrepareJob, stop: &AtomicBool) -> Result<(PathBuf, Stri
                             && path.file_name() == expected_name.file_name(),
                         "LR 返回了本次请求以外的文件"
                     );
-                    let packet = xmp::packet(&path)?.context("LR 导出没有完整 XMP 显影设置")?;
-                    let values = xmp::read(&path)?;
+                    let (values, packet) = xmp::read_with_packet(&path)?;
+                    let packet = packet.context("LR 导出没有完整 XMP 显影设置")?;
+                    *owned = CatalogExport::track(&path, &job.source);
                     return Ok((path, packet, values));
                 }
             }
@@ -426,7 +545,7 @@ struct Worker {
     receive: mpsc::Receiver<Event>,
 }
 impl Worker {
-    fn new(ctx: egui::Context) -> Self {
+    fn new(ctx: egui::Context, mut prime: Option<Prime>) -> Self {
         let queue = Arc::new((Mutex::new(VecDeque::<Job>::new()), Condvar::new()));
         let stop = Arc::new(AtomicBool::new(false));
         let generation = Arc::new(AtomicU64::new(0));
@@ -435,6 +554,8 @@ impl Worker {
         let thread = thread::Builder::new()
             .name("local-raw-editor".into())
             .spawn(move || {
+                // The last preview/save using LR resources must finish before cleanup.
+                let mut catalog_export = None;
                 loop {
                     let job = {
                         let (lock, wake) = &*q;
@@ -451,7 +572,10 @@ impl Worker {
                         Job::Quick(path) => {
                             let quick_started = Instant::now();
                             let quick = (|| -> Result<_> {
-                                let info = fastcull::arw::ArwInfo::read(&path)?;
+                                let info = match prime.as_mut().and_then(|p| p.metadata(&path)) {
+                                    Some(info) => info,
+                                    None => fastcull::arw::ArwInfo::read(&path)?,
+                                };
                                 // Publish the embedded image before opening/parsing
                                 // installed profiles, even on a cold profile disk.
                                 q.0.lock().unwrap().push_back(Job::Profiles(
@@ -464,6 +588,11 @@ impl Worker {
                                         orientation: info.orientation,
                                     });
                                     ctx.request_repaint();
+                                    // The exact full scene is already available. Avoid
+                                    // decoding/uploading a JPEG just to replace it.
+                                    if prime.as_ref().is_some_and(Prime::ready) {
+                                        return Ok(None);
+                                    }
                                 }
                                 let pixels = fastcull::imaging::decode_level(
                                     &path,
@@ -479,17 +608,18 @@ impl Worker {
                                         pixels.width as f32,
                                         pixels.height as f32,
                                     ));
-                                Ok((
+                                Ok(Some((
                                     egui::ColorImage::from_rgba_premultiplied(
                                         [pixels.width, pixels.height],
                                         &pixels.rgba,
                                     ),
                                     size,
                                     info.orientation,
-                                ))
+                                )))
                             })();
                             match quick {
-                                Ok((image, size, orientation)) => Event::Quick {
+                                Ok(None) => continue,
+                                Ok(Some((image, size, orientation))) => Event::Quick {
                                     image,
                                     ms: quick_started.elapsed().as_secs_f64() * 1000.,
                                     size,
@@ -510,10 +640,11 @@ impl Worker {
                             }
                             Event::Profiles(fastcull::raw_profiles::choices(&path, &model))
                         }
-                        Job::Prepare(job) => {
-                            Event::Prepared(prepare_catalog(&job, &s).map_err(|e| format!("{e:#}")))
-                        }
-                        Job::Preview(job) => {
+                        Job::Prepare(job) => Event::Prepared(
+                            prepare_catalog(&job, &s, &mut catalog_export)
+                                .map_err(|e| format!("{e:#}")),
+                        ),
+                        Job::Preview(mut job) => {
                             let started = Instant::now();
                             let output = cache_file(
                                 &job.identity_source,
@@ -528,8 +659,18 @@ impl Worker {
                                     stamp(&job.source)? == job.source_stamp,
                                     "RAW 已被其他程序修改，请重新加载"
                                 );
-                                let existing = fastcull::raw_float_cache::read(&output)
-                                    .ok()
+                                let existing = prime
+                                    .take()
+                                    .and_then(|p| p.consume(&job))
+                                    .or_else(|| {
+                                        (job.edge != 0
+                                            && job.nonce == 0
+                                            && is_preview_cache(output.parent().unwrap())
+                                            && fs::symlink_metadata(&output)
+                                                .is_ok_and(|m| m.is_file() && !is_link(&m)))
+                                        .then(|| fastcull::raw_float_cache::read(&output).ok())
+                                        .flatten()
+                                    })
                                     .filter(|frame| {
                                         xmp::parse_values(&job.packet)
                                             .and_then(|values| {
@@ -549,11 +690,10 @@ impl Worker {
                                     cached = true;
                                     image
                                 } else {
-                                    prepare_preview_cache(output.parent().unwrap())?;
                                     let rendered =
                                         local_raw::render_scene(&local_raw::SceneRequest {
                                             source: job.source.clone(),
-                                            xmp: job.packet,
+                                            xmp: std::mem::take(&mut job.packet),
                                             max_edge: job.edge,
                                         })?;
                                     // Cache is optional; a full disk must not hide an otherwise valid RAW frame.
@@ -563,10 +703,8 @@ impl Worker {
                                     // texture and camera-RGB cache retain full detail;
                                     // persist only the reusable fit preview.
                                     if job.edge != 0
-                                        && let Err(error) = fastcull::raw_float_cache::write(
-                                            &output,
-                                            &rendered.frame,
-                                        )
+                                        && job.nonce == 0
+                                        && let Err(error) = cache_preview(&output, &rendered.frame)
                                     {
                                         log::warn!("linear preview cache: {error:#}");
                                     }
@@ -576,12 +714,21 @@ impl Worker {
                                     g.load(Ordering::Relaxed) == job.generation,
                                     "superseded preview"
                                 );
-                                trim_previews(output.parent().unwrap(), &output);
+                                ensure!(
+                                    stamp(&job.source)? == job.source_stamp,
+                                    "RAW 已被其他程序修改，请重新加载"
+                                );
                                 Ok(Box::new(image))
                             })()
                             .map_err(|e| format!("{e:#}"));
                             if g.load(Ordering::Relaxed) != job.generation {
                                 continue;
+                            }
+                            if job.edge != 0 || job.generation == 1 {
+                                trim_previews(
+                                    output.parent().unwrap(),
+                                    (job.edge != 0).then_some(output.as_path()),
+                                );
                             }
                             Event::Scene {
                                 generation: job.generation,
@@ -646,8 +793,11 @@ impl Worker {
         }
     }
     fn preview(&self, mut job: PreviewJob) -> u64 {
-        local_raw::cancel_pending();
         job.generation = self.generation.fetch_add(1, Ordering::Relaxed) + 1;
+        // The first job can adopt an in-flight decode of this very photo.
+        if job.generation > 1 {
+            local_raw::cancel_pending();
+        }
         let generation = job.generation;
         let mut q = self.queue.0.lock().unwrap();
         q.retain(|j| !matches!(j, Job::Preview(_)));
@@ -702,9 +852,14 @@ fn exposure_limits(packet: &str) -> std::result::Result<(i32, i32), String> {
 }
 pub enum Action {
     None,
-    Cancel,
+    Close,
     Reload,
-    Saved(Box<(Values, Updates)>),
+}
+/// A completed write and a click can arrive during the same UI frame.
+/// The receipt must reach the culler even when the editor is about to close.
+pub struct Response {
+    pub action: Action,
+    pub saved: Option<Updates>,
 }
 pub struct Editor {
     recipe_clock: fastcull::raw_recipe::Clock,
@@ -728,6 +883,7 @@ pub struct Editor {
     source_orientation: Option<u16>,
     render_source: PathBuf,
     render_packet: String,
+    pub(crate) catalog_exposure: Option<i32>,
     preparing: bool,
     ready: bool,
     exposure: f64,
@@ -739,6 +895,7 @@ pub struct Editor {
     sample: Option<crate::raw_sample::SampleMap>,
     histogram: Option<crate::raw_histogram::Histogram>,
     picking: bool,
+    confirm_reload: bool,
     effective_wb: Option<WhiteBalance>,
     rendered_wb: Option<(f64, f64)>,
     balance: Balance,
@@ -751,6 +908,7 @@ pub struct Editor {
     grey_sampler: Option<fastcull::raw_color::GreySampler>,
     profile_status: String,
     profile_choice: String,
+    initial_choice: String,
     profile_choices: Vec<fastcull::raw_profiles::Choice>,
     profile_materialize: bool,
     color_warning: Option<String>,
@@ -791,10 +949,21 @@ impl Editor {
         catalog: Option<(PathBuf, String)>,
         nonce: u64,
     ) -> Result<Self> {
-        ensure!(supported(&path), "RAW 编辑第一版支持 ARW、NEF 和 DNG");
+        Self::with_prime(path, ctx, preview, catalog, nonce, None)
+    }
+    pub fn with_prime(
+        path: PathBuf,
+        ctx: &egui::Context,
+        preview: Option<Arc<crate::raw_preview::Preview>>,
+        catalog: Option<(PathBuf, String)>,
+        nonce: u64,
+        prime: Option<Prime>,
+    ) -> Result<Self> {
+        ensure!(supported(&path), "RAW 编辑支持 ARW、NEF、CR2 和 DNG");
         let path = std::path::absolute(path)?;
         let init_started = Instant::now();
-        let original = xmp::read(&path)?;
+        let source_stamp = stamp(&path)?;
+        let (original, packet) = xmp::read_with_packet(&path)?;
         fastcull::raw_trace::event(
             "editor_xmp_read",
             vec![(
@@ -815,13 +984,12 @@ impl Editor {
             .map(|v| v.to_string())
             .unwrap_or_default();
         let initial_exposure = f64::from(original.exposure.unwrap_or(0)) / 1_000_000.;
-        let packet = xmp::packet(&path)?;
         let profile_choice = initial_profile(&path, &original);
-        let profile_materialize = profile_choice == "Adobe Color"
-            && fastcull::enhanced_profile::available()
-            && !fastcull::enhanced_profile::packet_has_payload(packet.as_deref().unwrap_or(""))
-                .unwrap_or(false);
-        let source_stamp = stamp(&path)?;
+        let profile_materialize = needs_payload(&profile_choice, packet.as_deref());
+        ensure!(
+            stamp(&path)? == source_stamp,
+            "读取期间 RAW 已改变，请重新读取"
+        );
         let recipe_source = format!("{}|{:?}|{nonce}", path.display(), source_stamp);
         let mut editor = Self {
             recipe_clock: fastcull::raw_recipe::Clock::new(fastcull::raw_trace::unix_us()),
@@ -836,6 +1004,7 @@ impl Editor {
             path,
             render_source: PathBuf::new(),
             render_packet: packet.clone().unwrap_or_else(xmp::template),
+            catalog_exposure: None,
             preparing: catalog.is_some(),
             ready: catalog.is_none(),
             exposure: initial_exposure,
@@ -851,6 +1020,7 @@ impl Editor {
             sample: None,
             histogram: None,
             picking: false,
+            confirm_reload: false,
             effective_wb: original.white_balance.as_ref().and_then(|w| w.edit()),
             rendered_wb: None,
             source_orientation: original.orientation,
@@ -865,12 +1035,13 @@ impl Editor {
             balance: Balance::Original,
             temperature,
             tint,
-            worker: Worker::new(ctx.clone()),
+            worker: Worker::new(ctx.clone(), prime),
             generation: 0,
             texture: None,
             linear_texture: None,
             grey_sampler: None,
             profile_status: "正在读取配置文件…".into(),
+            initial_choice: profile_choice.clone(),
             profile_choice,
             profile_choices: Vec::new(),
             profile_materialize,
@@ -981,11 +1152,17 @@ impl Editor {
                 basic.set(c, Some(value));
             }
         }
+        // A suggested display profile alone does not make a photo dirty.
+        // Materialize it only for a real develop edit or explicit selection.
+        let develop_changed = exposure.is_some()
+            || white_balance.is_some()
+            || basic != BasicAdjustments::default()
+            || self.draft_crop != self.original.crop.unwrap_or_default()
+            || self.draft_orientation != self.base_orientation;
         Ok(Updates {
-            camera_profile: (self.profile_choice
-                != fastcull::raw_color::requested_profile(&self.original)
-                || (self.profile_choice == "Adobe Color" && self.profile_materialize))
-                .then(|| self.profile_choice.clone()),
+            camera_profile: (self.profile_choice != self.initial_choice || develop_changed)
+                .then(|| self.display_profile())
+                .flatten(),
             rating: (self.rating != self.original.rating.unwrap_or(0)).then_some(self.rating),
             crop: (self.draft_crop != self.original.crop.unwrap_or_default())
                 .then_some(self.draft_crop),
@@ -1107,6 +1284,7 @@ impl Editor {
         let settings = crate::raw_preview::DisplayState {
             settings: self.preview_settings(),
             provenance: Some(provenance),
+            packed_source: None,
         };
         if let (Some(editor), Some(texture)) = (&mut self.crop_editor, &self.texture) {
             let display = editor.display();
@@ -1136,8 +1314,15 @@ impl Editor {
             editor.overlay(ui, &response, rect);
         }
     }
+    fn display_profile(&self) -> Option<String> {
+        (self.profile_choice != fastcull::raw_color::requested_profile(&self.original)
+            || self.profile_choice != self.initial_choice
+            || (self.profile_choice == "Adobe Color" && self.profile_materialize))
+            .then(|| self.profile_choice.clone())
+    }
     fn scene_packet(&self) -> Result<String> {
         let mut updates = self.updates()?;
+        updates.camera_profile = self.display_profile();
         updates.basic = BasicAdjustments::default();
         updates.rating = None;
         if self.crop_editor.is_some() {
@@ -1323,10 +1508,10 @@ impl Editor {
             },
         }
     }
-    pub fn show(&mut self, ctx: &egui::Context) -> Action {
+    pub fn show(&mut self, ctx: &egui::Context) -> Response {
         let _ = self.refresh_recipe();
-        self.focus_overlay.shortcut(ctx);
         let mut action = Action::None;
+        let mut saved = None;
         let mut crop_action = crate::crop_ui::Action::None;
         while let Ok(event) = self.worker.receive.try_recv() {
             match event {
@@ -1393,6 +1578,19 @@ impl Editor {
                                     self.packet.as_deref().unwrap_or(&xmp::template()),
                                     &packet,
                                 )?;
+                                // A catalog export may predate a successful culling
+                                // edit. Rebase that absolute EV, including a reset to
+                                // zero, so opening the editor isn't itself an edit.
+                                if let Some(ev) = self.catalog_exposure {
+                                    merged = xmp::patch(
+                                        &merged,
+                                        &Updates {
+                                            exposure: Some(ev),
+                                            ..Default::default()
+                                        },
+                                    )?;
+                                    values.exposure = Some(ev);
+                                }
                                 if self.source_orientation.is_none()
                                     && let Some(orientation) = values.orientation
                                 {
@@ -1433,12 +1631,9 @@ impl Editor {
                             });
                             self.original = values;
                             self.profile_choice = initial_profile(&self.path, &self.original);
-                            self.profile_materialize = self.profile_choice == "Adobe Color"
-                                && fastcull::enhanced_profile::available()
-                                && !fastcull::enhanced_profile::packet_has_payload(
-                                    &self.render_packet,
-                                )
-                                .unwrap_or(false);
+                            self.initial_choice.clone_from(&self.profile_choice);
+                            self.profile_materialize =
+                                needs_payload(&self.profile_choice, Some(&self.render_packet));
                             self.draft_crop = self.original.crop.unwrap_or_default();
                             self.draft_orientation =
                                 self.original.orientation.unwrap_or(self.draft_orientation);
@@ -1499,9 +1694,8 @@ impl Editor {
                                 self.view.hundred_percent();
                             }
                             self.crop_ready = self.crop_editor.is_some();
-                            self.profile_status = frame.profile;
-                            self.color_warning = frame.warning;
-                            self.grey_sampler = Some(frame.grey);
+                            self.profile_status.clone_from(&frame.profile);
+                            self.color_warning.clone_from(&frame.warning);
                             self.rendered_wb = frame.temperature.zip(frame.tint);
                             if let (Some(t), Some(tint)) = (frame.temperature, frame.tint) {
                                 let wb = WhiteBalance::Custom {
@@ -1516,39 +1710,8 @@ impl Editor {
                                     }
                                 }
                             }
-                            let image = crate::raw_preview::LinearImage {
-                                #[cfg(any(windows, target_os = "macos"))]
-                                resident: frame.resident,
-                                size: frame.size,
-                                pixels: frame.pixels,
-                                recipe: crate::raw_preview::Recipe {
-                                    hue_sat: frame.pending_hue_sat,
-                                    extra_look: frame.recipe.extra_look.map(|v| {
-                                        crate::raw_preview::HsvLookup {
-                                            dims: v.dims,
-                                            data: v.data,
-                                            encoding: u32::from(
-                                                v.encoding == fastcull::dcp::Encoding::Srgb,
-                                            ),
-                                        }
-                                    }),
-                                    look: frame.recipe.look.map(|map| {
-                                        crate::raw_preview::HsvLookup {
-                                            dims: map.dims,
-                                            data: map.data,
-                                            encoding: if map.encoding
-                                                == fastcull::dcp::Encoding::Srgb
-                                            {
-                                                1
-                                            } else {
-                                                0
-                                            },
-                                        }
-                                    }),
-                                    curve: frame.recipe.curve,
-                                    baseline_exposure: frame.recipe.baseline_exposure,
-                                },
-                            };
+                            let (image, grey) = crate::raw_preview::LinearImage::from_frame(frame);
+                            self.grey_sampler = Some(grey);
                             self.histogram =
                                 Some(crate::raw_histogram::Histogram::from_linear(&image));
                             self.sample = None;
@@ -1676,7 +1839,16 @@ impl Editor {
                             self.confirmed = self.texture.is_some();
                             self.status = "适屏显影就绪".into();
                         }
-                        Err(error) => self.error = Some(error),
+                        Err(error) => {
+                            if self.frame_ticket.is_none() && !self.dirty() {
+                                // A usable embedded preview is not a developed
+                                // scene. Don't allow edits on a failed first
+                                // render; keep reload and close available.
+                                self.ready = false;
+                            }
+                            self.status = "RAW 显影失败".into();
+                            self.error = Some(error);
+                        }
                     }
                 }
                 Event::Saved {
@@ -1696,12 +1868,13 @@ impl Editor {
                         Ok((values, updates)) => {
                             self.last_saved_revision = Some(revision);
                             let latest = revision == self.recipe_clock.revision();
-                            if latest {
+                            if let Some(profile) = &updates.camera_profile {
+                                self.initial_choice.clone_from(profile);
                                 self.profile_materialize = false;
                             }
                             self.save_error = None;
                             self.source_orientation = values.orientation;
-                            self.original = values.clone();
+                            self.original = values;
                             self.base_orientation = self.draft_orientation;
                             if latest {
                                 self.balance = Balance::Original;
@@ -1732,7 +1905,7 @@ impl Editor {
                                 ("exposure_uev", updates.exposure.unwrap_or(0).to_string()),
                             ]);
                             fastcull::raw_trace::event("save_done", fields);
-                            action = Action::Saved(Box::new((values, updates)));
+                            saved = Some(updates);
                         }
                         Err(e) => {
                             let mut fields = revision.fields();
@@ -1762,33 +1935,90 @@ impl Editor {
                 }
             }
         }
-        if self.ready && !self.saving && !ctx.wants_keyboard_input() {
-            for (key, value) in [
-                (egui::Key::Num0, 0),
-                (egui::Key::Num1, 1),
-                (egui::Key::Num2, 2),
-                (egui::Key::Num3, 3),
-                (egui::Key::Num4, 4),
-                (egui::Key::Num5, 5),
-            ] {
-                if ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, key)) {
-                    self.rating = value;
-                }
-            }
+        let mut save_shortcut = false;
+        if self.ready
+            && !self.saving
+            && !self.confirm_reload
+            && !ctx.wants_keyboard_input()
+            && !egui::Popup::is_any_open(ctx)
+        {
+            // Holding a toggle key must not commit a just-opened crop,
+            // alternate between fit/100%, or queue extra saves.
+            ctx.input_mut(|i| {
+                i.events.retain(|event| {
+                    !matches!(
+                        event,
+                        egui::Event::Key {
+                            key: egui::Key::T
+                                | egui::Key::Z
+                                | egui::Key::F
+                                | egui::Key::O
+                                | egui::Key::S
+                                | egui::Key::Enter
+                                | egui::Key::Escape,
+                            pressed: true,
+                            repeat: true,
+                            ..
+                        }
+                    )
+                });
+            });
+            self.focus_overlay.shortcut(ctx);
+            save_shortcut =
+                ctx.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::S));
+            ctx.input_mut(|i| {
+                i.events.retain(|event| {
+                    if let egui::Event::Key {
+                        key,
+                        pressed: true,
+                        modifiers,
+                        repeat,
+                        ..
+                    } = event
+                        && modifiers.is_none()
+                        && let Some(rating) = [
+                            egui::Key::Num0,
+                            egui::Key::Num1,
+                            egui::Key::Num2,
+                            egui::Key::Num3,
+                            egui::Key::Num4,
+                            egui::Key::Num5,
+                        ]
+                        .iter()
+                        .position(|k| k == key)
+                    {
+                        if !repeat {
+                            self.rating = rating as u8;
+                        }
+                        return false;
+                    }
+                    true
+                })
+            });
             if let Some(editor) = &mut self.crop_editor {
                 if ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape)) {
                     crop_action = crate::crop_ui::Action::Cancel;
-                }
-                if ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Enter)) {
+                } else if ctx.input_mut(|i| {
+                    i.consume_key(egui::Modifiers::NONE, egui::Key::Enter)
+                        || i.consume_key(egui::Modifiers::NONE, egui::Key::T)
+                }) {
                     crop_action = crate::crop_ui::Action::Apply;
-                }
-                if ctx.input_mut(|i| i.consume_key(egui::Modifiers::CTRL, egui::Key::Z)) {
+                } else if ctx.input_mut(|i| {
+                    i.consume_key(
+                        egui::Modifiers::COMMAND.plus(egui::Modifiers::SHIFT),
+                        egui::Key::Z,
+                    ) || i.consume_key(egui::Modifiers::COMMAND, egui::Key::Y)
+                }) {
+                    editor.redo();
+                } else if ctx.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::Z)) {
                     editor.undo();
                 }
-                if ctx.input_mut(|i| i.consume_key(egui::Modifiers::CTRL, egui::Key::Y)) {
-                    editor.redo();
-                }
             } else {
+                if self.picking
+                    && ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape))
+                {
+                    self.picking = false;
+                }
                 if ctx.input_mut(|i| {
                     i.consume_key(egui::Modifiers::NONE, egui::Key::Z)
                         || i.consume_key(egui::Modifiers::NONE, egui::Key::F)
@@ -1807,14 +2037,33 @@ impl Editor {
             }
         }
         egui::TopBottomPanel::top("raw-edit-title").show(ctx, |ui| {
-            ui.horizontal_wrapped(|ui| {
+            ui.horizontal(|ui| {
                 crate::appearance::control(ui);
                 ui.strong("RAW 编辑");
-                ui.label(self.path.file_name().unwrap_or_default().to_string_lossy());
+                let name = self.path.file_name().unwrap_or_default().to_string_lossy();
+                ui.allocate_ui_with_layout(
+                    Vec2::new((ui.available_width() * 0.48).max(40.), 22.),
+                    egui::Layout::left_to_right(egui::Align::Center),
+                    |ui| {
+                        ui.add(egui::Label::new(name).truncate())
+                            .on_hover_text(self.path.display().to_string());
+                    },
+                );
                 if self.rendering || self.saving || self.preparing {
                     ui.spinner();
                 }
-                ui.weak(&self.status);
+                if let Some(error) = &self.error {
+                    ui.add(
+                        egui::Label::new(
+                            egui::RichText::new(error).color(ui.visuals().error_fg_color),
+                        )
+                        .truncate(),
+                    )
+                    .on_hover_text(error);
+                } else {
+                    ui.add(egui::Label::new(egui::RichText::new(&self.status).weak()).truncate())
+                        .on_hover_text(&self.status);
+                }
             });
         });
         let mut histogram_slot = None;
@@ -1826,14 +2075,40 @@ impl Editor {
                     .inner_margin(14.),
             )
             .show(ctx, |ui| {
-                ui.spacing_mut().item_spacing = Vec2::new(8., 8.);
+                ui.spacing_mut().item_spacing = Vec2::new(6., 5.);
+                ui.spacing_mut().interact_size.y = 24.;
                 ui.spacing_mut().slider_rail_height = 3.;
+                if self.crop_editor.is_some()
+                    && save_shortcut
+                    && matches!(crop_action, crate::crop_ui::Action::None)
+                    && self.crop_ready
+                    && !self.rendering
+                    && self.changed_at.is_none()
+                {
+                    save_shortcut = false;
+                    self.retry_save();
+                    if let Err(error) = self.auto_save() {
+                        self.error = Some(format!("{error:#}"));
+                    }
+                }
+                if let Some(editor) = &mut self.crop_editor {
+                    ui.weak("应用后返回调色，保存时写入 XMP");
+                    ui.add_enabled_ui(!self.saving, |ui| {
+                        let clicked = editor.controls(ui);
+                        if !matches!(clicked, crate::crop_ui::Action::None) {
+                            crop_action = clicked;
+                        }
+                    });
+                    return;
+                }
                 egui::TopBottomPanel::bottom("raw-actions")
+                    .show_separator_line(false)
                     .frame(egui::Frame::new().inner_margin(egui::Margin {
-                        top: 10,
+                        top: 5,
                         ..Default::default()
                     }))
                     .show_inside(ui, |ui| {
+                        ui.separator();
                         ui.horizontal(|ui| {
                             ui.weak("星级");
                             crate::ui::rating_control(
@@ -1844,24 +2119,17 @@ impl Editor {
                             if ui
                                 .add_enabled(
                                     self.ready && !self.saving && self.source_size.is_some(),
-                                    egui::Button::new("裁切 T")
-                                        .selected(self.crop_editor.is_some()),
+                                    egui::Button::new("裁切 T"),
                                 )
                                 .clicked()
+                                && let Err(error) = self.begin_crop()
                             {
-                                let result = if self.crop_editor.is_some() {
-                                    self.finish_crop(true)
-                                } else {
-                                    self.begin_crop()
-                                };
-                                if let Err(error) = result {
-                                    self.error = Some(format!("{error:#}"));
-                                }
+                                self.error = Some(format!("{error:#}"));
                             }
                         });
                         ui.horizontal(|ui| {
                             ui.weak("查看");
-                            for (fit, label) in [(true, "适屏"), (false, "100%")] {
+                            for (fit, label) in [(true, "适配"), (false, "1:1")] {
                                 if ui
                                     .add_enabled(
                                         !self.saving && self.ready && self.crop_editor.is_none(),
@@ -1891,31 +2159,46 @@ impl Editor {
                                         .fixed_decimals(0)
                                         .suffix("%"),
                                 )
-                                .on_hover_text("单击居中放大 / 返回适配 · 拖动平移 · 滚轮缩放 · F 或 Z 切换适配 / 100%")
+                                .on_hover_text("拖动或输入缩放比例 · F 或 Z 切换适配与原始像素")
                                 .changed()
                             {
                                 self.view.set_scale(percent / 100.);
                             }
+                            ui.separator();
+                            self.focus_overlay.control(ui);
                         });
                         let valid = self.updates();
-                        self.focus_overlay.control(ui);
                         if let Err(error) = &valid {
                             ui.colored_label(ui.visuals().error_fg_color, error.to_string());
                         }
+                        let pending = !valid.as_ref().is_ok_and(|changes| changes.empty())
+                            || self.crop_editor.is_some();
+                        let can_save = !self.saving
+                            && self.ready
+                            && valid.is_ok()
+                            && pending
+                            && (self.confirmed || self.crop_ready || self.prefetching)
+                            && (!self.rendering || self.prefetching)
+                            && self.changed_at.is_none();
                         if ui
-                            .add_enabled(
-                                !self.saving
-                                    && self.ready
-                                    && valid.is_ok()
-                                    && (self.dirty() || self.crop_editor.is_some())
-                                    && (self.confirmed || self.crop_ready || self.prefetching)
-                                    && (!self.rendering || self.prefetching)
-                                    && self.changed_at.is_none(),
-                                egui::Button::new(egui::RichText::new("保存调整到 XMP").color(Color32::WHITE))
-                                    .fill(Color32::from_rgb(49, 102, 211))
-                                    .min_size(Vec2::new(ui.available_width(), 32.)),
-                            )
+                            .add_enabled_ui(can_save, |ui| {
+                                ui.add_sized(
+                                    [ui.available_width(), 32.],
+                                    egui::Button::new(
+                                        egui::RichText::new("保存调整到 XMP").color(Color32::WHITE),
+                                    )
+                                    .fill(Color32::from_rgb(49, 102, 211)),
+                                )
+                            })
+                            .inner
+                            .on_hover_text("保存调整并继续编辑（Ctrl/Cmd+S）")
+                            .on_disabled_hover_text(if pending {
+                                "等待预览更新或修正输入后再保存"
+                            } else {
+                                "没有未保存的调整"
+                            })
                             .clicked()
+                            || (can_save && save_shortcut)
                         {
                             self.retry_save();
                             if let Err(error) = self.auto_save() {
@@ -1923,60 +2206,110 @@ impl Editor {
                             }
                         }
                         ui.horizontal(|ui| {
+                            let width = (ui.available_width() - ui.spacing().item_spacing.x) * 0.5;
                             if ui
-                                .add_enabled(!self.saving, egui::Button::new("重新读取"))
-                                .on_hover_text("重新读取 RAW / XMP，丢弃本窗口草稿")
+                                .add_enabled(
+                                    !self.saving && !self.preparing,
+                                    egui::Button::new("重新读取").min_size(Vec2::new(width, 26.)),
+                                )
+                                .on_hover_text("从磁盘重新读取 RAW 和显影设置")
                                 .clicked()
                             {
-                                action = Action::Reload;
+                                if pending {
+                                    self.confirm_reload = true;
+                                } else {
+                                    action = Action::Reload;
+                                }
                             }
                             if ui
-                                .add_enabled(!self.saving, egui::Button::new("关闭窗口"))
-                                .on_hover_text(if self.dirty() {
+                                .add_enabled(
+                                    !self.saving,
+                                    egui::Button::new(if pending {
+                                        "保存并关闭"
+                                    } else {
+                                        "关闭窗口"
+                                    })
+                                    .min_size(Vec2::new(width, 26.)),
+                                )
+                                .on_hover_text(if pending {
                                     "关闭前自动保存 XMP"
                                 } else {
-                                    "关闭 RAW 编辑窗口，自动保存修改"
+                                    "关闭 RAW 编辑窗口"
                                 })
                                 .clicked()
                             {
-                                action = Action::Cancel;
+                                action = Action::Close;
                             }
                         });
                     });
-                if let Some(editor) = &mut self.crop_editor {
-                    egui::ScrollArea::vertical().show(ui, |ui| {
-                        ui.add_enabled_ui(!self.saving, |ui| {
-                            crop_action = editor.controls(ui);
-                        });
-                    });
+                if self.crop_editor.is_some() {
                     return;
                 }
                 if self.histogram.is_some() {
-                    histogram_slot=Some(crate::raw_histogram::Histogram::allocate(ui));
+                    histogram_slot = Some(crate::raw_histogram::Histogram::allocate(ui));
                 } else {
                     ui.strong("直方图");
-                    ui.add_space(124.);
+                    ui.add_space(crate::raw_histogram::plot_height(ui));
                     ui.weak("正在加载预览…");
                 }
-                ui.weak(format!("配置文件：{}", self.profile_status))
-                    .on_hover_text(
-                        self.color_warning
-                            .as_deref()
-                            .unwrap_or("本地高精度显影；默认色调与滑块模型仍可能与 LR 不同。"),
-                    );
+                let (mut show_tone, mut show_color) = (false, false);
+                ui.allocate_ui_with_layout(
+                    Vec2::new(ui.available_width(), 24.),
+                    egui::Layout::right_to_left(egui::Align::Center),
+                    |ui| {
+                        if ctx.content_rect().height() < 840. {
+                            show_color = ui
+                                .button("颜色 ↓")
+                                .on_hover_text("定位到白平衡与饱和度")
+                                .clicked();
+                            show_tone = ui
+                                .button("明暗 ↑")
+                                .on_hover_text("返回配置文件与明暗调整")
+                                .clicked();
+                        }
+                        ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                            ui.add(
+                                egui::Label::new(egui::RichText::new(&self.profile_status).weak())
+                                    .truncate(),
+                            )
+                            .on_hover_text(
+                                self.color_warning.as_deref().unwrap_or(
+                                    "本地高精度显影；默认色调与滑块模型仍可能与 LR 不同。",
+                                ),
+                            );
+                        });
+                    },
+                );
                 ui.separator();
+                // Keep the scrollbar visible when the color section is below
+                // the fold. Reserve its own width, clear of the value fields.
+                ui.spacing_mut().scroll = egui::style::ScrollStyle::solid();
+                ui.spacing_mut().scroll.bar_width = 6.;
+                ui.spacing_mut().scroll.foreground_color = true;
                 egui::ScrollArea::vertical()
+                    .id_salt("raw-adjustments")
+                    .animated(false)
                     .auto_shrink([false, false])
                     .show(ui, |ui| {
+                        if show_tone {
+                            ui.scroll_to_cursor(Some(egui::Align::TOP));
+                        }
                         let (mut native_changed, mut changed) = (false, false);
                         ui.add_enabled_ui(!self.saving && self.ready, |ui| {
-                            native_changed |=
-                                profile_picker(ui, &mut self.profile_choice, &self.profile_choices);
+                            native_changed |= ui
+                                .horizontal(|ui| {
+                                    profile_picker(
+                                        ui,
+                                        &mut self.profile_choice,
+                                        &self.profile_choices,
+                                    )
+                                })
+                                .inner;
                             ui.add_space(5.);
                             ui.separator();
                             section_header(
                                 ui,
-                                "色调",
+                                "明暗",
                                 &mut self.enable_light,
                                 "预览亮度调整；不改保存参数",
                             );
@@ -1986,8 +2319,7 @@ impl Editor {
                                         ui,
                                         "曝光",
                                         &mut self.exposure,
-                                        f64::from(*min) / 1e6
-                                            ..=f64::from(*max) / 1e6,
+                                        f64::from(*min) / 1e6..=f64::from(*max) / 1e6,
                                         0.01,
                                         false,
                                         "",
@@ -2011,6 +2343,9 @@ impl Editor {
                             }
                             ui.add_space(5.);
                             ui.separator();
+                            if show_color {
+                                ui.scroll_to_cursor(Some(egui::Align::TOP));
+                            }
                             section_header(
                                 ui,
                                 "颜色",
@@ -2218,6 +2553,7 @@ impl Editor {
                 let display = crate::raw_preview::DisplayState {
                     settings,
                     provenance: Some(provenance),
+                    packed_source: None,
                 };
                 if let Some(preview) = &self.preview {
                     let uv = [
@@ -2273,7 +2609,11 @@ impl Editor {
                 ui.painter().text(
                     area.center(),
                     egui::Align2::CENTER_CENTER,
-                    "正在后台加载 RAW / XMP…",
+                    if self.error.is_some() {
+                        "预览加载失败，可点击「重新读取」重试"
+                    } else {
+                        "正在后台加载 RAW / XMP…"
+                    },
                     egui::FontId::proportional(16.),
                     Color32::GRAY,
                 );
@@ -2392,8 +2732,26 @@ impl Editor {
                 ]);
             }
         }
+        if self.confirm_reload {
+            let dialog = egui::Modal::new(egui::Id::new("raw-reload-confirm")).show(ctx, |ui| {
+                ui.heading("放弃未保存的调整？");
+                ui.label("重新读取将丢弃当前草稿和未完成的裁切。");
+                ui.horizontal(|ui| {
+                    if ui.button("继续编辑").clicked() {
+                        self.confirm_reload = false;
+                    }
+                    if ui.button("放弃并重新读取").clicked() {
+                        self.confirm_reload = false;
+                        action = Action::Reload;
+                    }
+                });
+            });
+            if dialog.should_close() {
+                self.confirm_reload = false;
+            }
+        }
         self.smoke(ctx);
-        action
+        Response { action, saved }
     }
     fn trace_edit_input(&mut self, mut fields: Vec<(&'static str, String)>) {
         let _ = self.refresh_recipe();
@@ -2584,6 +2942,21 @@ impl Editor {
                 self.smoke_at = Instant::now();
             }
             1 if directory.join("00-loaded.png").is_file() => {
+                if std::env::var_os("FASTCULL_RAW_INSPECT_ONLY").is_some() {
+                    fs::write(
+                        directory.join("result.txt"),
+                        format!(
+                            "inspect=true dirty={} full={} exposure={}",
+                            self.dirty(),
+                            self.full,
+                            self.original.exposure.unwrap_or_default()
+                        ),
+                    )
+                    .unwrap();
+                    self.smoke_step = 30;
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                    return;
+                }
                 if std::env::var_os("FASTCULL_RAW_PRELOAD_SMOKE").is_some() {
                     if !self.full || self.rendering {
                         ctx.request_repaint_after(Duration::from_millis(50));
@@ -2822,6 +3195,12 @@ fn initial_full_eligible(size: Option<Vec2>, gpu: bool) -> bool {
     gpu && size.is_some_and(|s| s.x > 0. && s.y > 0. && s.x * s.y <= 60_000_000.)
 }
 
+fn needs_payload(profile: &str, packet: Option<&str>) -> bool {
+    profile == "Adobe Color"
+        && fastcull::enhanced_profile::available()
+        && !fastcull::enhanced_profile::packet_has_payload(packet.unwrap_or("")).unwrap_or(false)
+}
+
 fn initial_profile(path: &Path, values: &Values) -> String {
     if path
         .extension()
@@ -2853,6 +3232,7 @@ fn profile_picker(
     egui::ComboBox::from_id_salt("raw-camera-profile")
         .width(ui.available_width().min(240.))
         .height(260.)
+        .truncate()
         .selected_text(
             choices
                 .iter()
@@ -2914,7 +3294,7 @@ fn adjustment_slider(
 ) -> bool {
     ui.push_id(label, |ui| {
         ui.horizontal(|ui| {
-            ui.add_sized([64., 22.], egui::Label::new(label));
+            ui.add_sized([76., 22.], egui::Label::new(label).truncate());
             ui.spacing_mut().slider_width = (ui.available_width() - 66.).max(60.);
             let slider = ui
                 .scope(|ui| {
@@ -2932,6 +3312,8 @@ fn adjustment_slider(
                     }
                     ui.add(
                         egui::Slider::new(value, range.clone())
+                            // Do not round imported EV values merely by displaying them.
+                            .clamping(egui::SliderClamping::Edits)
                             .step_by(step)
                             .logarithmic(logarithmic)
                             .show_value(false)
@@ -2989,6 +3371,7 @@ fn adjustment_slider(
                     [54., 22.],
                     egui::DragValue::new(value)
                         .range(range)
+                        .clamp_existing_to_range(false)
                         .speed(step)
                         .fixed_decimals(if step < 1. { 2 } else { 0 })
                         .suffix(suffix),
@@ -3148,6 +3531,10 @@ mod tests {
     #[test]
     fn failed_initial_full_falls_back_once_then_reports_errors() {
         let (_dir, ctx, mut editor, send) = idle_preload_fixture(Vec2::new(6000., 4000.));
+        // Simulate the first scene, with only the embedded preview available.
+        editor.frame_ticket = None;
+        editor.confirmed = false;
+        editor.prefetch_at = None;
         editor.full = true;
         editor.initial_full_fallback = true;
         editor.rendering = true;
@@ -3187,6 +3574,11 @@ mod tests {
             editor.show(ctx);
         });
         assert!(editor.error.is_some());
+        assert!(!editor.ready && !editor.rendering);
+        assert!(
+            editor.auto_save().unwrap(),
+            "unmodified failed preview can close"
+        );
     }
     fn idle_preload_fixture(
         size: Vec2,
@@ -3219,6 +3611,149 @@ mod tests {
             editor.show(ctx);
         });
         (directory, ctx, editor, send)
+    }
+    #[test]
+    fn cull_raw_exposure_overrides_a_stale_catalog_only_after_a_local_edit() {
+        for ev in [Some(1_333_333), Some(0), None] {
+            let (_dir, ctx, mut editor, send) = idle_preload_fixture(Vec2::new(6., 4.));
+            editor.catalog_exposure = ev;
+            let packet = xmp::patch(
+                &xmp::template(),
+                &Updates {
+                    exposure: Some(-700_000),
+                    basic: BasicAdjustments {
+                        contrast: Some(22),
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+            let values = xmp::parse_values(&packet).unwrap();
+            send.send(Event::Prepared(Ok((editor.path.clone(), packet, values))))
+                .unwrap();
+            let _ = ctx.run(Default::default(), |ctx| {
+                editor.show(ctx);
+            });
+            let expected = ev.unwrap_or(-700_000);
+            assert_eq!(editor.exposure, f64::from(expected) / 1_000_000.);
+            assert_eq!(editor.original.exposure, Some(expected));
+            assert_eq!(editor.updates().unwrap().exposure, None);
+            let merged = xmp::parse_values(&editor.render_packet).unwrap();
+            assert_eq!(merged.exposure, Some(expected));
+            assert_eq!(merged.basic.contrast, Some(22));
+        }
+    }
+    #[test]
+    fn crop_keys_apply_or_cancel_even_when_no_button_is_clicked() {
+        for (key, apply) in [
+            (egui::Key::Escape, false),
+            (egui::Key::Enter, true),
+            (egui::Key::T, true),
+        ] {
+            let (_dir, ctx, mut editor, _send) = idle_preload_fixture(Vec2::new(6000., 4000.));
+            let old = editor.draft_crop;
+            editor.begin_crop().unwrap();
+            let crop = editor.crop_editor.as_mut().unwrap();
+            crop.select_ratio("方形".into(), Some(1.0));
+            let expected = if apply { crop.value() } else { old };
+            let _ = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        Vec2::new(850., 650.),
+                    )),
+                    events: vec![egui::Event::Key {
+                        key,
+                        physical_key: None,
+                        pressed: true,
+                        repeat: false,
+                        modifiers: egui::Modifiers::NONE,
+                    }],
+                    ..Default::default()
+                },
+                |ctx| {
+                    editor.show(ctx);
+                },
+            );
+            assert!(editor.crop_editor.is_none());
+            assert_eq!(editor.draft_crop, expected);
+            assert_eq!(editor.dirty(), apply);
+            assert!(!editor.path.with_extension("xmp").exists());
+        }
+    }
+    #[test]
+    fn held_toggle_keys_do_not_reenter_crop_or_reverse_zoom() {
+        for key in [egui::Key::F, egui::Key::Z, egui::Key::T] {
+            let (_dir, ctx, mut editor, _send) = idle_preload_fixture(Vec2::new(6000., 4000.));
+            let press = || egui::RawInput {
+                events: vec![egui::Event::Key {
+                    key,
+                    physical_key: None,
+                    pressed: true,
+                    repeat: false,
+                    modifiers: egui::Modifiers::NONE,
+                }],
+                ..Default::default()
+            };
+            for _ in 0..4 {
+                // egui derives repeat from the previous frame's keys_down.
+                let _ = ctx.run(press(), |ctx| {
+                    editor.show(ctx);
+                });
+                if key == egui::Key::T {
+                    assert!(editor.crop_editor.is_some());
+                } else {
+                    assert!(!editor.view.is_fit());
+                }
+            }
+        }
+    }
+    #[test]
+    fn editor_shortcuts_respect_input_order_and_popup_focus() {
+        let (_dir, ctx, mut editor, _send) = idle_preload_fixture(Vec2::new(6000., 4000.));
+        let keys = |keys: &[egui::Key]| egui::RawInput {
+            events: keys
+                .iter()
+                .map(|&key| egui::Event::Key {
+                    key,
+                    physical_key: None,
+                    pressed: true,
+                    repeat: false,
+                    modifiers: egui::Modifiers::NONE,
+                })
+                .collect(),
+            ..Default::default()
+        };
+        let _ = ctx.run(keys(&[egui::Key::Num5, egui::Key::Num1]), |ctx| {
+            editor.show(ctx);
+        });
+        assert_eq!(editor.rating, 1, "last physical keystroke wins");
+        let _ = ctx.run(keys(&[egui::Key::Num3, egui::Key::T]), |ctx| {
+            egui::Popup::open_id(ctx, egui::Id::new("profile-menu"));
+            editor.show(ctx);
+        });
+        assert_eq!(editor.rating, 1);
+        assert!(editor.crop_editor.is_none());
+    }
+    #[test]
+    fn escape_leaves_the_white_balance_picker_without_modifying_the_recipe() {
+        let (_dir, ctx, mut editor, _send) = idle_preload_fixture(Vec2::new(6000., 4000.));
+        editor.picking = true;
+        let input = egui::RawInput {
+            events: vec![egui::Event::Key {
+                key: egui::Key::Escape,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: egui::Modifiers::NONE,
+            }],
+            ..Default::default()
+        };
+        let _ = ctx.run(input, |ctx| {
+            editor.show(ctx);
+        });
+        assert!(!editor.picking && !editor.dirty());
     }
     #[test]
     fn full_preload_respects_memory_budget_and_pending_user_work() {
@@ -3355,6 +3890,26 @@ mod tests {
         );
     }
     #[test]
+    fn opening_and_closing_default_dng_does_not_write_a_develop_recipe() {
+        let dir = tempfile::tempdir().unwrap();
+        let raw = dir.path().join("测试.dng");
+        let xmp = raw.with_extension("xmp");
+        fs::write(&raw, b"placeholder").unwrap();
+        fs::write(&xmp, xmp::template()).unwrap();
+        let mut editor = Editor::new(raw, &egui::Context::default(), None, None).unwrap();
+        assert!(!editor.dirty(), "display defaults are not user edits");
+        assert!(editor.auto_save().unwrap());
+        assert_eq!(fs::read_to_string(xmp).unwrap(), xmp::template());
+        editor.exposure = 0.7;
+        assert!(editor.dirty());
+        if fastcull::enhanced_profile::available() {
+            assert_eq!(
+                editor.updates().unwrap().camera_profile.as_deref(),
+                Some("Adobe Color")
+            );
+        }
+    }
+    #[test]
     fn dng_default_preserves_saved_profile_but_not_an_unrelated_sidecar() {
         let dir = tempfile::tempdir().unwrap();
         let raw = dir.path().join("photo.dng");
@@ -3377,6 +3932,154 @@ mod tests {
         };
         assert_eq!(initial_profile(&raw, &look), "Custom Look");
     }
+    fn text_position(shapes: &[egui::epaint::ClippedShape], text: &str) -> Option<egui::Pos2> {
+        fn find(s: &egui::epaint::Shape, text: &str) -> Option<egui::Pos2> {
+            match s {
+                egui::epaint::Shape::Text(t) if t.galley.text() == text => {
+                    Some(t.pos + t.galley.rect.center().to_vec2())
+                }
+                egui::epaint::Shape::Vec(v) => v.iter().find_map(|s| find(s, text)),
+                _ => None,
+            }
+        }
+        shapes.iter().find_map(|s| find(&s.shape, text))
+    }
+    fn pointer_click(pos: egui::Pos2) -> Vec<egui::Event> {
+        let mut events = vec![egui::Event::PointerMoved(pos)];
+        for pressed in [true, false] {
+            events.push(egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed,
+                modifiers: Default::default(),
+            });
+        }
+        events
+    }
+    fn edit_frame(
+        ctx: &egui::Context,
+        editor: &mut Editor,
+        events: Vec<egui::Event>,
+    ) -> (egui::FullOutput, Response) {
+        let mut response = None;
+        let output = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    Vec2::new(850., 650.),
+                )),
+                events,
+                ..Default::default()
+            },
+            |ctx| {
+                let result = editor.show(ctx);
+                if response.as_ref().is_none_or(|r: &Response| {
+                    r.saved.is_none() && matches!(r.action, Action::None)
+                }) {
+                    response = Some(result);
+                }
+            },
+        );
+        (output, response.unwrap())
+    }
+    fn click_control(ctx: &egui::Context, editor: &mut Editor, text: &str) -> Response {
+        edit_frame(ctx, editor, vec![]);
+        let frame = edit_frame(ctx, editor, vec![]).0;
+        let pos =
+            text_position(&frame.shapes, text).unwrap_or_else(|| panic!("missing control {text}"));
+        assert!(pos.x < 850. && pos.y < 650.);
+        edit_frame(ctx, editor, pointer_click(pos)).1
+    }
+    #[test]
+    fn reload_requires_explicit_discard_and_can_be_cancelled() {
+        let (_dir, ctx, mut editor, _send) = idle_preload_fixture(Vec2::new(6., 4.));
+        editor.prefetch_at = None;
+        editor.rating = 3;
+        assert!(matches!(
+            click_control(&ctx, &mut editor, "重新读取").action,
+            Action::None
+        ));
+        assert!(editor.confirm_reload);
+        let _ = click_control(&ctx, &mut editor, "继续编辑");
+        assert!(!editor.confirm_reload && editor.dirty());
+        assert_eq!(editor.rating, 3);
+        let _ = click_control(&ctx, &mut editor, "重新读取");
+        assert!(matches!(
+            click_control(&ctx, &mut editor, "放弃并重新读取").action,
+            Action::Reload
+        ));
+        assert!(!editor.path.with_extension("xmp").exists());
+    }
+    #[test]
+    fn closing_on_the_save_completion_frame_also_returns_the_receipt() {
+        let (_dir, ctx, mut editor, send) = idle_preload_fixture(Vec2::new(6., 4.));
+        editor.prefetch_at = None;
+        editor.rating = 4;
+        edit_frame(&ctx, &mut editor, vec![]);
+        let frame = edit_frame(&ctx, &mut editor, vec![]).0;
+        let pos = text_position(&frame.shapes, "保存并关闭").unwrap();
+        let updates = editor.updates().unwrap();
+        send.send(Event::Saved {
+            revision: editor.refresh_recipe().unwrap(),
+            result: Ok((
+                Values {
+                    rating: Some(4),
+                    ..Default::default()
+                },
+                updates,
+            )),
+            packet: None,
+            source_stamp: None,
+        })
+        .unwrap();
+        let response = edit_frame(&ctx, &mut editor, pointer_click(pos)).1;
+        assert!(matches!(response.action, Action::Close));
+        assert_eq!(response.saved.unwrap().rating, Some(4));
+    }
+    #[test]
+    fn small_editor_section_buttons_jump_both_directions() {
+        let (_dir, ctx, mut editor, _send) = idle_preload_fixture(Vec2::new(6., 4.));
+        editor.prefetch_at = None;
+        let _ = click_control(&ctx, &mut editor, "颜色 ↓");
+        let out = edit_frame(&ctx, &mut editor, vec![]).0;
+        let sat = text_position(&out.shapes, "自然饱和度").expect("color panel in view");
+        assert!(sat.y > 180. && sat.y < 500.);
+        let _ = click_control(&ctx, &mut editor, "明暗 ↑");
+        let out = edit_frame(&ctx, &mut editor, vec![]).0;
+        let profile = text_position(&out.shapes, "配置文件").expect("profile back in view");
+        assert!(profile.y > 140. && profile.y < 265.);
+        assert!(!editor.dirty());
+    }
+    #[test]
+    fn scrolling_a_small_editor_reaches_color_without_zooming_or_moving_actions() {
+        let (_dir, ctx, mut editor, _send) = idle_preload_fixture(Vec2::new(6., 4.));
+        editor.prefetch_at = None;
+        edit_frame(&ctx, &mut editor, vec![]);
+        let first = edit_frame(&ctx, &mut editor, vec![]).0;
+        let reload = text_position(&first.shapes, "重新读取").unwrap();
+        let target = text_position(&first.shapes, "对比度").unwrap();
+        let level = editor.view.scale();
+        for _ in 0..6 {
+            edit_frame(
+                &ctx,
+                &mut editor,
+                vec![
+                    egui::Event::PointerMoved(target),
+                    egui::Event::MouseWheel {
+                        unit: egui::MouseWheelUnit::Point,
+                        delta: Vec2::new(0., -120.),
+                        modifiers: Default::default(),
+                    },
+                ],
+            );
+        }
+        let last = edit_frame(&ctx, &mut editor, vec![]).0;
+        let saturation = text_position(&last.shapes, "自然饱和度").unwrap();
+        assert!(saturation.y > 180. && saturation.y < reload.y - 100.);
+        assert_eq!(text_position(&last.shapes, "重新读取").unwrap(), reload);
+        assert_eq!(editor.view.scale(), level);
+        assert!(!editor.dirty());
+    }
     #[test]
     fn profile_picker_accepts_real_pointer_selection() {
         let ctx = egui::Context::default();
@@ -3391,18 +4094,6 @@ mod tests {
                 label: "Embedded camera".into(),
             },
         ];
-        fn text_position(shapes: &[egui::epaint::ClippedShape], text: &str) -> Option<egui::Pos2> {
-            fn find(s: &egui::epaint::Shape, text: &str) -> Option<egui::Pos2> {
-                match s {
-                    egui::epaint::Shape::Text(t) if t.galley.text() == text => {
-                        Some(t.pos + t.galley.rect.center().to_vec2())
-                    }
-                    egui::epaint::Shape::Vec(v) => v.iter().find_map(|s| find(s, text)),
-                    _ => None,
-                }
-            }
-            shapes.iter().find_map(|s| find(&s.shape, text))
-        }
         let mut frame = |events: Vec<egui::Event>| {
             ctx.run(
                 egui::RawInput {
@@ -3423,27 +4114,10 @@ mod tests {
         let _ = frame(vec![]);
         let output = frame(vec![]);
         let at = text_position(&output.shapes, "Adobe Standard").unwrap();
-        let click = |p: egui::Pos2| {
-            vec![
-                egui::Event::PointerMoved(p),
-                egui::Event::PointerButton {
-                    pos: p,
-                    button: egui::PointerButton::Primary,
-                    pressed: true,
-                    modifiers: Default::default(),
-                },
-                egui::Event::PointerButton {
-                    pos: p,
-                    button: egui::PointerButton::Primary,
-                    pressed: false,
-                    modifiers: Default::default(),
-                },
-            ]
-        };
-        let _ = frame(click(at));
+        let _ = frame(pointer_click(at));
         let output = frame(vec![]);
         let at = text_position(&output.shapes, "Embedded camera").expect("profile menu opened");
-        let _ = frame(click(at));
+        let _ = frame(pointer_click(at));
         assert_eq!(selected, "Embedded");
     }
     fn scene_fixture(size: [usize; 2]) -> Box<fastcull::raw_color::Frame> {
@@ -3568,17 +4242,9 @@ mod tests {
     }
     #[test]
     fn ordinary_wheel_zooms_the_raw_canvas() {
-        let directory = tempfile::tempdir().unwrap();
-        let path = directory.path().join("wheel.ARW");
-        fs::write(&path, b"private UI fixture").unwrap();
-        let ctx = egui::Context::default();
-        let mut editor = Editor::new(path, &ctx, None, None).unwrap();
-        editor.source_size = Some(Vec2::new(6000., 4000.));
-        editor.texture = Some(ctx.load_texture(
-            "fixture",
-            egui::ColorImage::filled([60, 40], Color32::GRAY),
-            Default::default(),
-        ));
+        // Keep a valid fit scene, independent of background disk decode timing.
+        let (_dir, ctx, mut editor, _send) = idle_preload_fixture(Vec2::new(6000., 4000.));
+        editor.prefetch_at = None;
         for frame in 0..3 {
             let mut events = vec![egui::Event::PointerMoved(egui::pos2(300., 300.))];
             if frame == 2 {
@@ -3769,7 +4435,7 @@ mod tests {
         let mut saved = None;
         while saved.is_none() {
             let _ = ctx.run(Default::default(), |ctx| {
-                if let Action::Saved(value) = editor.show(ctx) {
+                if let Some(value) = editor.show(ctx).saved {
                     saved = Some(value);
                 }
             });
@@ -3780,7 +4446,7 @@ mod tests {
             );
             thread::sleep(Duration::from_millis(5));
         }
-        let (_, updates) = *saved.unwrap();
+        let updates = saved.unwrap();
         assert_eq!(updates.rating, Some(4));
         assert_eq!(updates.crop, Some(crop));
         assert_eq!(updates.exposure, Some(650_000));
@@ -3822,6 +4488,24 @@ mod tests {
         assert_eq!(editor.rating, 5);
         assert!(editor.dirty());
         assert_eq!(xmp::read(&path).unwrap().rating, Some(2));
+    }
+    #[test]
+    fn passive_frames_preserve_sub_step_exposure_and_do_not_create_a_save() {
+        let (_dir, ctx, mut editor, _send) = idle_preload_fixture(Vec2::new(6., 4.));
+        editor.prefetch_at = None;
+        editor.original.exposure = Some(-1_914_894);
+        editor.exposure = -1.914894;
+        let before = editor.refresh_recipe().unwrap();
+        for _ in 0..4 {
+            let _ = ctx.run(Default::default(), |ctx| {
+                editor.show(ctx);
+            });
+            assert_eq!(editor.exposure, -1.914894);
+            assert_eq!(before, editor.refresh_recipe().unwrap());
+            assert!(!editor.dirty());
+        }
+        assert!(editor.auto_save().unwrap());
+        assert!(!editor.path.with_extension("xmp").exists());
     }
     #[test]
     fn adjustment_sliders_settle_after_pointer_release_without_rerendering() {
@@ -3975,20 +4659,84 @@ mod tests {
         assert_eq!(fs::read(source.join("masks/a.acr")).unwrap(), asset);
     }
     #[test]
+    fn only_reclaim_simple_unchanged_private_lr_exports_after_use() {
+        let root = tempfile::tempdir().unwrap();
+        let original = root.path().join("原片.arw");
+        fs::write(&original, b"original").unwrap();
+        for case in [
+            "simple",
+            "missing-marker",
+            "changed",
+            "extra",
+            "mask",
+            "same",
+        ] {
+            let export = root
+                .path()
+                .join("raw-cache")
+                .join(format!("lr-test-{case}"));
+            fs::create_dir_all(&export).unwrap();
+            let raw = export.join("原片.arw");
+            fs::copy(&original, &raw).unwrap();
+            let sidecar = raw.with_extension("xmp");
+            fs::write(&sidecar, b"settings").unwrap();
+            if case != "missing-marker" {
+                fs::write(export.join(".fastcull-adobe-export"), b"").unwrap();
+            }
+            if case == "mask" {
+                fs::write(export.join("original.acr"), b"masks").unwrap();
+            }
+            let lease = CatalogExport::track(&raw, if case == "same" { &raw } else { &original });
+            assert_eq!(
+                lease.is_some(),
+                matches!(case, "simple" | "changed" | "extra")
+            );
+            if case == "changed" {
+                fs::write(&sidecar, b"external settings").unwrap();
+            }
+            if case == "extra" {
+                fs::write(export.join("new.txt"), b"keep").unwrap();
+            }
+            assert!(raw.exists());
+            drop(lease);
+            assert_eq!(export.exists(), case != "simple");
+            assert_eq!(raw.exists(), case != "simple");
+            assert_eq!(sidecar.exists(), case != "simple");
+            assert_eq!(fs::read(&original).unwrap(), b"original");
+        }
+    }
+    #[test]
     fn preview_budget_leaves_unrelated_files_and_current_image() {
         let directory = tempfile::tempdir().unwrap();
         prepare_preview_cache(directory.path()).unwrap();
         let keep = directory.path().join("0000000000000000.png");
         for i in 0..66 {
-            fs::write(directory.path().join(format!("{i:016x}.png")), b"png").unwrap();
+            fs::write(
+                directory.path().join(format!("{i:016x}.png")),
+                b"\x89PNG\r\n\x1a\n",
+            )
+            .unwrap();
         }
         fs::write(directory.path().join("user-photo.png"), b"photo").unwrap();
-        trim_previews(directory.path(), &keep);
+        let unrelated = directory.path().join("ffffffffffffffff.fcr");
+        fs::write(&unrelated, b"not a cache").unwrap();
+        trim_previews(directory.path(), Some(&keep));
         assert!(keep.is_file());
         assert_eq!(
             fs::read(directory.path().join("user-photo.png")).unwrap(),
             b"photo"
         );
-        assert_eq!(fs::read_dir(directory.path()).unwrap().count(), 66);
+        assert_eq!(fs::read(&unrelated).unwrap(), b"not a cache");
+        assert!(cache_preview(&unrelated, &scene_fixture([4, 4])).is_err());
+        assert_eq!(fs::read_dir(directory.path()).unwrap().count(), 67);
+    }
+    #[test]
+    fn cache_in_a_nonempty_unmarked_directory_is_neither_adopted_nor_trimmed() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("0000000000000000.fcr");
+        fs::write(&file, b"FC_FLOAT_RAW_V2\0").unwrap();
+        assert!(prepare_preview_cache(dir.path()).is_err());
+        trim_previews(dir.path(), None);
+        assert_eq!(fs::read(file).unwrap(), b"FC_FLOAT_RAW_V2\0");
     }
 }

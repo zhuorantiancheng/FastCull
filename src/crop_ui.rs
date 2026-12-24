@@ -58,7 +58,7 @@ pub fn save_presets(path: &Path, presets: &[Preset]) -> anyhow::Result<()> {
         writeln!(file, "{}\t{}\t{}", p.name.trim(), p.width, p.height)?;
     }
     file.as_file().sync_all()?;
-    file.persist(path).map_err(|e| e.error)?;
+    crate::settings::persist_preference(file, path)?;
     Ok(())
 }
 
@@ -185,6 +185,46 @@ impl Editor {
         }
     }
     pub fn controls(&mut self, ui: &mut egui::Ui) -> Action {
+        let mut action = Action::None;
+        egui::TopBottomPanel::bottom("crop-actions")
+            .show_separator_line(false)
+            .frame(egui::Frame::new().inner_margin(egui::Margin::symmetric(0, 6)))
+            .show_inside(ui, |ui| {
+                ui.separator();
+                ui.horizontal(|ui| {
+                    let width = (ui.available_width() - ui.spacing().item_spacing.x) * 0.5;
+                    if ui
+                        .add_sized(
+                            [width, 32.],
+                            egui::Button::new(
+                                egui::RichText::new("应用裁切").color(Color32::WHITE),
+                            )
+                            .fill(Color32::from_rgb(49, 102, 211)),
+                        )
+                        .on_hover_text("应用当前裁切（Enter）")
+                        .clicked()
+                    {
+                        action = Action::Apply;
+                    }
+                    if ui
+                        .add_sized([width, 32.], egui::Button::new("取消"))
+                        .on_hover_text("放弃本次裁切（Esc）")
+                        .clicked()
+                    {
+                        action = Action::Cancel;
+                    }
+                });
+            });
+        ui.spacing_mut().scroll = egui::style::ScrollStyle::solid();
+        ui.spacing_mut().scroll.bar_width = 6.;
+        ui.spacing_mut().scroll.foreground_color = true;
+        egui::ScrollArea::vertical()
+            .id_salt("crop-options")
+            .auto_shrink([false, false])
+            .show(ui, |ui| self.options(ui));
+        action
+    }
+    fn options(&mut self, ui: &mut egui::Ui) {
         ui.heading("裁切");
         ui.add_space(8.);
         ui.label("预设比例");
@@ -378,25 +418,12 @@ impl Editor {
         ui.add_space(8.);
         let size = self.geometry.rect.size();
         ui.label(format!("约 {:.0} × {:.0} 像素", size.x, size.y));
-        ui.weak(
-            "拖动边框或八个手柄改变范围；框内拖动位置，框外拖动重画。旋转时自动约束到照片边缘。",
-        );
-        ui.weak("锁定比例时，拖动角点自动适应横拍 / 竖拍。解锁后可自由改变宽高。");
+        ui.weak("拖动边框调整范围，框内移动，框外重画。");
+        ui.weak("锁定比例后，拖动角点可切换横竖方向。");
         ui.weak("Enter 应用 · Esc 取消 · Ctrl/Cmd+Z 撤销");
         if let Some(e) = self.error.as_ref().or(self.presets_error.as_ref()) {
             ui.colored_label(ui.visuals().error_fg_color, e);
         }
-        ui.separator();
-        let mut action = Action::None;
-        ui.horizontal(|ui| {
-            if ui.button("应用裁切").clicked() {
-                action = Action::Apply;
-            }
-            if ui.button("取消").clicked() {
-                action = Action::Cancel;
-            }
-        });
-        action
     }
     pub fn overlay(&mut self, ui: &mut egui::Ui, response: &egui::Response, image: Rect) {
         let display = self.display();

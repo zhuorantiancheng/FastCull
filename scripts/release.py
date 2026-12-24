@@ -59,7 +59,7 @@ SOURCE_SCRIPTS = ['build-release.ps1', 'build-native.ps1', 'build-icons.py', 're
                   'analyze_startup.py', 'verify_feature_images.py', 'native_smoke.py', 'crop_smoke.py',
                   'install-bridge.ps1', 'verify_samples.py', 'build-macos.py', 'install-macos.command',
                   'acr_reference_manifest.py', 'raw_bench.py', 'raw_native_dispatch_check.py',
-                  'raw_recipe_check.py', 'raw_reference_eval.py', 'raw_sensor_check.py']
+                  'raw_cull_sensor_check.py', 'raw_recipe_check.py', 'raw_reference_eval.py', 'raw_sensor_check.py']
 
 
 def sha(path):

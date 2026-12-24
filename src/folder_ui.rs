@@ -3,11 +3,24 @@ use fastcull::{
     organizing::{Node, Plan},
     session::Session,
 };
+use icu_collator::{
+    Collator, CollatorBorrowed, CollatorPreferences, preferences::CollationNumericOrdering,
+};
+use icu_locale_core::locale;
 use std::{
+    cmp::Ordering,
     collections::BTreeSet,
     path::{Path, PathBuf},
-    sync::Arc,
+    sync::{Arc, LazyLock},
 };
+
+// Use pinyin collation and compare digit runs by numeric value.
+static FOLDER_NAME_COLLATOR: LazyLock<CollatorBorrowed<'static>> = LazyLock::new(|| {
+    let mut preferences: CollatorPreferences = locale!("zh-u-co-pinyin").into();
+    preferences.numeric_ordering = Some(CollationNumericOrdering::True);
+    Collator::try_new(preferences, Default::default())
+        .expect("compiled Chinese pinyin collation data")
+});
 
 pub struct Editor {
     pub open: bool,
@@ -15,10 +28,12 @@ pub struct Editor {
     pub recursive: bool,
     pub plan: Plan,
     pub photos: BTreeSet<usize>,
+    removed: BTreeSet<usize>,
     anchor: Option<usize>,
     file: Option<PathBuf>,
     query: String,
     tree: Arc<Vec<Node>>,
+    sort: FolderSort,
     pub blocked: bool,
     dialog: Option<Dialog>,
     pub error: Option<String>,
@@ -30,6 +45,61 @@ pub struct Editor {
     pub last_target: Option<PathBuf>,
     pub advance: bool,
     requests: Vec<MoveRequest>,
+}
+
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+enum FolderSort {
+    #[default]
+    NameAscending,
+    NameDescending,
+    CountDescending,
+    CountAscending,
+}
+
+impl FolderSort {
+    const OPTIONS: [(Self, &'static str); 4] = [
+        (Self::NameAscending, "名称升序"),
+        (Self::NameDescending, "名称降序"),
+        (Self::CountDescending, "照片数从多到少"),
+        (Self::CountAscending, "照片数从少到多"),
+    ];
+
+    fn compare(self, a: &Node, b: &Node) -> Ordering {
+        let name = || {
+            let a_name = a.path.file_name().unwrap_or_else(|| a.path.as_os_str());
+            let b_name = b.path.file_name().unwrap_or_else(|| b.path.as_os_str());
+            FOLDER_NAME_COLLATOR
+                .compare(&a_name.to_string_lossy(), &b_name.to_string_lossy())
+                .then_with(|| a.path.cmp(&b.path))
+        };
+        match self {
+            Self::NameAscending => name(),
+            Self::NameDescending => name().reverse(),
+            Self::CountDescending => b.count.cmp(&a.count).then_with(name),
+            Self::CountAscending => a.count.cmp(&b.count).then_with(name),
+        }
+    }
+
+    fn sort_tree(self, nodes: &mut [Node], folders: &BTreeSet<PathBuf>) {
+        nodes.sort_unstable_by(|a, b| self.compare(a, b));
+        self.sort_children(nodes, folders);
+    }
+
+    fn sort_children(self, nodes: &mut [Node], folders: &BTreeSet<PathBuf>) {
+        for node in nodes {
+            node.children.sort_unstable_by(|a, b| {
+                self.compare(displayed_child(a, folders), displayed_child(b, folders))
+            });
+            self.sort_children(&mut node.children, folders);
+        }
+    }
+}
+
+fn displayed_child<'a>(mut node: &'a Node, folders: &BTreeSet<PathBuf>) -> &'a Node {
+    while node.direct == 0 && node.children.len() == 1 && !folders.contains(&node.path) {
+        node = &node.children[0];
+    }
+    node
 }
 
 pub struct MoveRequest {
@@ -68,7 +138,9 @@ impl Editor {
         } else {
             Plan::new("standalone".into(), paths.to_vec())
         };
-        let tree = Arc::new(plan.tree());
+        let sort = FolderSort::default();
+        let mut tree = plan.tree();
+        sort.sort_tree(&mut tree, &plan.folders);
         let blocked = error.is_some();
         Self {
             open: paths
@@ -80,9 +152,11 @@ impl Editor {
             selected: None,
             recursive: true,
             plan,
-            tree,
+            tree: Arc::new(tree),
+            sort,
             blocked,
             photos: BTreeSet::new(),
+            removed: BTreeSet::new(),
             anchor: None,
             file: if blocked { None } else { binding.map(|b| b.0) },
             query: String::new(),
@@ -110,8 +184,13 @@ impl Editor {
     }
     pub fn create_folder(&mut self, parent: &Path, name: &str) -> anyhow::Result<PathBuf> {
         let result = self.plan.create_folder(parent, name, self.file.as_deref());
-        self.tree = Arc::new(self.plan.tree());
+        self.refresh_tree();
         result
+    }
+    fn refresh_tree(&mut self) {
+        let mut tree = self.plan.tree_excluding(&self.removed);
+        self.sort.sort_tree(&mut tree, &self.plan.folders);
+        self.tree = Arc::new(tree);
     }
     pub fn new_dialog(&mut self, parent: PathBuf) {
         self.dialog = Some(Dialog::New {
@@ -129,9 +208,14 @@ impl Editor {
         self.dialog = None;
     }
     pub fn allows(&self, i: usize) -> bool {
-        self.selected
-            .as_ref()
-            .is_none_or(|p| self.plan.in_folder(i, p, self.recursive))
+        !self.is_removed(i)
+            && self
+                .selected
+                .as_ref()
+                .is_none_or(|p| self.plan.in_folder(i, p, self.recursive))
+    }
+    pub fn is_removed(&self, i: usize) -> bool {
+        self.removed.contains(&i)
     }
     pub fn editing(&self, ctx: &egui::Context) -> bool {
         self.dialog.is_some() || ctx.memory(|m| m.focused()) == Some(egui::Id::new("folder-search"))
@@ -180,6 +264,25 @@ impl Editor {
             Vec::new()
         }
     }
+    pub fn visible_selection(&self, current: usize, visible: &[usize]) -> Vec<usize> {
+        let mut selected: Vec<_> = visible
+            .iter()
+            .copied()
+            .filter(|i| self.photos.contains(i))
+            .collect();
+        if selected.is_empty() && visible.contains(&current) {
+            selected.push(current);
+        }
+        selected
+    }
+    pub fn remove_photos(&mut self, removed: &[usize]) {
+        self.removed.extend(removed);
+        self.photos.retain(|i| !self.removed.contains(i));
+        if self.anchor.is_some_and(|i| self.removed.contains(&i)) {
+            self.anchor = None;
+        }
+        self.refresh_tree();
+    }
     pub fn stage(&mut self, indices: &[usize], target: &Path) -> bool {
         if self.direct && !self.blocked {
             self.requests.push(MoveRequest {
@@ -196,7 +299,7 @@ impl Editor {
             .and_then(|file| self.plan.stage(indices, target, file));
         match result {
             Ok(()) => {
-                self.tree = Arc::new(self.plan.tree());
+                self.refresh_tree();
                 self.error = None;
                 true
             }
@@ -219,7 +322,7 @@ impl Editor {
             }
             self.plan.sources[index] = path;
         }
-        self.tree = Arc::new(self.plan.tree());
+        self.refresh_tree();
     }
     pub fn repeat_move(&mut self, current: usize, visible: &[usize]) {
         if let Some(target) = self.last_target.clone() {
@@ -262,6 +365,27 @@ impl Editor {
                             name: String::new(),
                         });
                     }
+                }
+                let mut sort = self.sort;
+                egui::ComboBox::from_id_salt("folder-sort")
+                    .width(88.)
+                    .selected_text(match sort {
+                        FolderSort::NameAscending => "名称 ↑",
+                        FolderSort::NameDescending => "名称 ↓",
+                        FolderSort::CountDescending => "照片数 ↓",
+                        FolderSort::CountAscending => "照片数 ↑",
+                    })
+                    .show_ui(ui, |ui| {
+                        for (option, label) in FolderSort::OPTIONS {
+                            ui.selectable_value(&mut sort, option, label);
+                        }
+                    })
+                    .response
+                    .on_hover_text("文件夹排序");
+                if self.sort != sort {
+                    self.sort = sort;
+                    let tree = Arc::make_mut(&mut self.tree);
+                    sort.sort_tree(tree, &self.plan.folders);
                 }
             });
         });
@@ -419,13 +543,7 @@ impl Editor {
                 })
                 .body(|ui| {
                     for child in &node.children {
-                        let mut compact = child;
-                        while compact.direct == 0
-                            && compact.children.len() == 1
-                            && !self.plan.folders.contains(&compact.path)
-                        {
-                            compact = &compact.children[0];
-                        }
+                        let compact = displayed_child(child, &self.plan.folders);
                         changed |= self.node(ui, compact, selection);
                     }
                 });
@@ -593,8 +711,8 @@ impl Editor {
                     ui.horizontal(|ui| {
                         if ui.button("创建").clicked() {
                             match self.create_folder(parent, name) {
-                                Ok(path) => { self.tree = Arc::new(self.plan.tree()); if !self.direct { self.selected = Some(path); } changed = true; self.error = None; close = true; }
-                                Err(e) => { self.tree = Arc::new(self.plan.tree()); self.error = Some(format!("{e:#}")); }
+                                Ok(path) => { if !self.direct { self.selected = Some(path); } changed = true; self.error = None; close = true; }
+                                Err(e) => { self.error = Some(format!("{e:#}")); }
                             }
                         }
                         if ui.button("取消").clicked() { close = true; }
@@ -607,6 +725,7 @@ impl Editor {
                     let mut folders = Vec::new();
                     fn collect(nodes: &[Node], out: &mut Vec<PathBuf>) { for n in nodes { out.push(n.path.clone()); collect(&n.children, out); } }
                     collect(&self.tree, &mut folders);
+                    folders.sort_unstable();
                     let target_name = target.file_name().map_or_else(|| target.display().to_string(), |s| s.to_string_lossy().into_owned());
                     egui::ComboBox::from_id_salt("move-destination").width(ui.available_width()).truncate().selected_text(target_name)
                         .show_ui(ui, |ui| {
@@ -647,7 +766,7 @@ impl Editor {
                                 });
                                 if ui.add_sized(Vec2::new(80., 34.),egui::Button::new("取消此项")).clicked() && let Some(file) = &self.file {
                                     match self.plan.cancel(&from, file) {
-                                        Ok(()) => { self.tree = Arc::new(self.plan.tree()); self.error = None; changed = true; }
+                                        Ok(()) => { self.refresh_tree(); self.error = None; changed = true; }
                                         Err(e) => self.error = Some(format!("{e:#}")),
                                     }
                                 }
@@ -670,6 +789,118 @@ impl Editor {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn folder_sort_menu_reorders_displayed_siblings_and_tracks_counts() {
+        let root = PathBuf::from("photos");
+        let first = root.join("outer/半蹼鹬");
+        let second = root.join("反嘴鹬");
+        let third = root.join("三趾滨鹬");
+        let paths = [
+            first.join("1.ARW"),
+            first.join("2.ARW"),
+            second.join("3.ARW"),
+            second.join("4.ARW"),
+            second.join("5.ARW"),
+            third.join("6.ARW"),
+            third.join("7.ARW"),
+        ];
+        let ctx = egui::Context::default();
+        ctx.style_mut(|style| style.animation_time = 0.);
+        let mut editor = Editor::new(&paths, None);
+        editor.selected = Some(first.clone());
+        let render = |editor: &mut Editor, events| {
+            ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        Vec2::new(640., 480.),
+                    )),
+                    events,
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::SidePanel::left("test-tree")
+                        .exact_width(220.)
+                        .show(ctx, |ui| assert!(!editor.show(ui, 0, &[0, 1], 240.)));
+                },
+            )
+        };
+        let click = |editor: &mut Editor, label| {
+            render(editor, vec![]);
+            let output = render(editor, vec![]);
+            let position = output
+                .shapes
+                .iter()
+                .find_map(|shape| match &shape.shape {
+                    egui::Shape::Text(text) if text.galley.job.text == label => {
+                        Some(text.pos + text.galley.size() / 2.)
+                    }
+                    _ => None,
+                })
+                .unwrap_or_else(|| panic!("missing label: {label}"));
+            render(editor, vec![egui::Event::PointerMoved(position)]);
+            for pressed in [true, false] {
+                render(
+                    editor,
+                    vec![
+                        egui::Event::PointerMoved(position),
+                        egui::Event::PointerButton {
+                            pos: position,
+                            button: egui::PointerButton::Primary,
+                            pressed,
+                            modifiers: egui::Modifiers::NONE,
+                        },
+                    ],
+                );
+            }
+            render(editor, vec![]);
+        };
+        let assert_order = |paths: [&PathBuf; 3]| {
+            let row_y = |path: &PathBuf| {
+                ctx.read_response(egui::Id::new(("folder-row", path)))
+                    .unwrap()
+                    .rect
+                    .top()
+            };
+            let [first, second, third] = paths.map(row_y);
+            assert!(
+                first < second && second < third,
+                "{paths:?} at y={first}, {second}, {third}"
+            );
+        };
+
+        render(&mut editor, vec![]);
+        assert_order([&first, &second, &third]);
+        click(&mut editor, "名称 ↑");
+        click(&mut editor, "名称降序");
+        assert_order([&third, &second, &first]);
+        click(&mut editor, "名称 ↓");
+        click(&mut editor, "照片数从少到多");
+        assert_order([&first, &third, &second]);
+        click(&mut editor, "照片数 ↑");
+        click(&mut editor, "照片数从多到少");
+        assert_order([&second, &first, &third]);
+
+        editor.relocated(vec![(2, third.join("3.ARW"))]);
+        render(&mut editor, vec![]);
+        render(&mut editor, vec![]);
+        assert_order([&third, &first, &second]);
+        assert_eq!(editor.selected.as_ref(), Some(&first));
+    }
+
+    #[test]
+    fn folder_name_order_compares_numeric_suffixes_by_value() {
+        let editor = Editor::new(
+            &[
+                PathBuf::from("photos/相册10/1.ARW"),
+                PathBuf::from("photos/相册2/2.ARW"),
+            ],
+            None,
+        );
+        assert!(editor.tree[0].children[0].path.ends_with("相册2"));
+    }
+
     #[test]
     fn overflowing_tree_reserves_scrollbar_lane_and_aligns_counts() {
         for width in [220., 360.] {

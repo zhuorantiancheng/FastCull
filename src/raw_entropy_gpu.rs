@@ -294,7 +294,9 @@ impl Context {
     }
 }
 pub fn entropy_enabled() -> bool {
-    ACTIVE.lock().unwrap().is_some()
+    // Parallel CPU tiles do not need a device. The editor can already
+    // unpack them while DX12/Metal is still being initialized.
+    (EDITOR_STARTING.load(std::sync::atomic::Ordering::Acquire) || ACTIVE.lock().unwrap().is_some())
         && !std::env::var("FASTCULL_RAW_COMPUTE").is_ok_and(|v| v == "cpu")
         && !std::env::var("FASTCULL_RAW_ENTROPY").is_ok_and(|v| v == "cpu")
 }
@@ -318,9 +320,6 @@ pub fn try_entropy(image: &Image, cancelled: &(dyn Fn() -> bool + Sync)) -> Resu
             "entropy disabled (FASTCULL_RAW_ENTROPY=cpu or no GPU context)".into(),
         ));
     }
-    let Some(context) = ACTIVE.lock().unwrap().clone() else {
-        return Ok(Outcome::Unavailable("no GPU context installed".into()));
-    };
     let start = std::time::Instant::now();
     // On an 8-worker host, independent prefix-table streams measured faster
     // than GPU dispatch + transfer, even on the tested discrete adapter.
@@ -365,6 +364,9 @@ pub fn try_entropy(image: &Image, cancelled: &(dyn Fn() -> bool + Sync)) -> Resu
             }
         }
     }
+    let Some(context) = editor_context() else {
+        return Ok(Outcome::Unavailable("no GPU context installed".into()));
+    };
     match context.decode_entropy(image, cancelled) {
         Ok((out, bytes)) => {
             let ms = start.elapsed().as_secs_f64() * 1000.;

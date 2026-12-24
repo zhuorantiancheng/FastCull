@@ -319,6 +319,64 @@ fn element_style_and_namespace_insertion_are_valid() {
     assert!(out.contains("crs:Exposure2012='+1.25'"));
 }
 #[test]
+fn bridge_rejection_round_trips_stars_in_raw_sidecars_and_jpeg() {
+    let dir = tempfile::tempdir().unwrap();
+    let jpeg = dir.path().join("sample.jpg");
+    fs::write(&jpeg, include_bytes!("fixtures/tiny.jpg")).unwrap();
+    for path in [dir.path().join("sample.ARW"), jpeg] {
+        for (rating, flag, disk_rating, stars, selected) in [
+            (Some(3), Some("reject"), -1, 3, "reject"),
+            (Some(5), None, -1, 5, "reject"),
+            (None, Some(""), 5, 5, ""),
+            (None, Some("reject"), -1, 5, "reject"),
+            (None, Some("pick"), 5, 5, "pick"),
+        ] {
+            xmp::write(
+                &path,
+                &Updates {
+                    rating,
+                    flag: flag.map(str::to_owned),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+            let packet = xmp::packet(&path).unwrap().unwrap();
+            assert!(packet.contains(&format!("xmp:Rating=\"{disk_rating}\"")));
+            let values = xmp::read(&path).unwrap();
+            assert_eq!(values.rating, Some(stars));
+            assert_eq!(values.flag.as_deref(), Some(selected));
+        }
+    }
+}
+
+#[test]
+fn bridge_standard_rejection_and_legacy_flags_are_both_readable() {
+    let external = xmp_text("xmp:Rating='-1.0'");
+    assert_eq!(
+        xmp::parse_values(&external).unwrap().flag.as_deref(),
+        Some("reject")
+    );
+    let legacy = xmp_text("xmp:Rating='4' sr:Flag='reject'");
+    let values = xmp::parse_values(&legacy).unwrap();
+    assert_eq!(values.flag.as_deref(), Some("reject"));
+    assert_eq!(values.rating, Some(4));
+    for input in [external, legacy] {
+        let cleared = xmp::patch(
+            &input,
+            &Updates {
+                flag: Some(String::new()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            xmp::parse_values(&cleared).unwrap().flag.as_deref(),
+            Some("")
+        );
+    }
+}
+
+#[test]
 fn namespace_aliases_are_resolved_without_rewriting_tags() {
     let text = xmp_text("xmp:Rating='2'")
         .replace("xmlns:xmp=", "xmlns:m=")

@@ -68,6 +68,25 @@ def saved_attributes(path):
     return result
 
 
+def verify_balance(event, attributes, previous_scene):
+    # In As Shot mode, the sliders display the effective camera balance. DNGs
+    # may still contain the last custom Temperature/Tint pair in their XMP.
+    if event.get('kind') == 'drag' and attributes.get(CRS + 'WhiteBalance') == 'As Shot':
+        assert previous_scene is not None, f'missing camera balance for {event}'
+        scene, original = previous_scene
+        assert scene['recipe_session'] == event['recipe_session'], event
+        assert scene['recipe_revision'] <= event['recipe_revision'], event
+        for key in ('WhiteBalance', 'Temperature', 'Tint'):
+            assert original.get(CRS + key) == attributes.get(CRS + key), (key, event)
+        for key in ('temperature', 'tint'):
+            assert int(event[key]) == round(float(scene['wb_' + key])), (key, event)
+        return
+    if event.get('kind') == 'drag-final-wb':
+        assert attributes[CRS + 'WhiteBalance'] == 'Custom', event
+    assert int(attributes[CRS + 'Temperature']) == int(event['temperature']), event
+    assert int(attributes[CRS + 'Tint']) == int(event['tint']), event
+
+
 def verify(root):
     events = sorted((json.loads(line)
                      for path in root.rglob('raw-trace-*.jsonl')
@@ -97,7 +116,11 @@ def verify(root):
         if event['stage'] in ('histogram_recipe', 'capture'):
             assert frame(event) in prepared, f'frame recipe not prepared: {event}'
     revisions = {}
+    scenes = {}
     for event in events:
+        if event['stage'] == 'scene_ready' and not event.get('provisional', False):
+            key = (event['recipe_session'], event['recipe_revision'])
+            scenes[key[0]] = (event, records[key]['attributes'])
         if event['stage'] != 'edit_input':
             continue
         session, revision = event['recipe_session'], event['recipe_revision']
@@ -111,8 +134,7 @@ def verify(root):
             assert [int(attributes[CRS + key]) for key in BASIC] == [
                 int(value) for value in event['basic'].split(',')], event
         if event.get('temperature'):
-            assert int(attributes[CRS + 'Temperature']) == int(event['temperature']), event
-            assert int(attributes[CRS + 'Tint']) == int(event['tint']), event
+            verify_balance(event, attributes, scenes.get(session))
     successful = [event for event in events if event['stage'] == 'save_done' and event['ok']]
     assert successful, f'{root}: no successful metadata save'
     for event in successful:

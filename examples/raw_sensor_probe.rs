@@ -1,6 +1,24 @@
 //! Compare LibRaw and custom entropy at the same native unpack boundary.
 #[cfg(any(windows, target_os = "macos"))]
 fn main() -> anyhow::Result<()> {
+    // The native unpack callback can enter debug WGSL validation while the
+    // LibRaw call is still on the stack. The default Windows executable stack
+    // is insufficient for that nesting with unoptimized dependencies.
+    #[cfg(all(windows, debug_assertions))]
+    {
+        std::thread::Builder::new()
+            .name("raw-sensor-probe".into())
+            .stack_size(16 * 1024 * 1024)
+            .spawn(compare)?
+            .join()
+            .map_err(|_| anyhow::anyhow!("sensor probe worker failed"))?
+    }
+    #[cfg(not(all(windows, debug_assertions)))]
+    compare()
+}
+
+#[cfg(any(windows, target_os = "macos"))]
+fn compare() -> anyhow::Result<()> {
     use anyhow::{Context, ensure};
     use fastcull::raw_sensor::{self, Backend};
     use std::{path::Path, time::Instant};
