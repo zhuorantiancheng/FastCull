@@ -4,7 +4,7 @@
 
 A fast RAW/JPEG photo culler with local RAW development, Adobe Bridge and Lightroom Classic integration. Windows installer and separate Apple Silicon / Intel macOS packages.
 
-macOS 的构建、安装和验证范围见 [macOS 说明](docs/MACOS.md)。下述安装包和快捷键说明针对 Windows。
+[v2.12.0](https://github.com/zhuorantiancheng/FastCull/releases/tag/v2.12.0) 先发布 Windows x64 安装包和便携版。macOS 用户请下载 [v2.11.0](https://github.com/zhuorantiancheng/FastCull/releases/tag/v2.11.0) 的 Apple Silicon 或 Intel 包。macOS 的构建、安装和验证范围见 [macOS 说明](docs/MACOS.md)。下述安装包和快捷键说明针对 Windows。
 
 **软件更新**　从 2.12.0 起，欢迎页的「软件更新」和选片窗口左下角的齿轮都能检查 [GitHub 正式版](https://github.com/zhuorantiancheng/FastCull/releases/latest)。默认启动时后台检查，成功后 24 小时内不再自动请求。可关闭自动检查，随时手动检查。检查时仅请求发布清单，不上传照片、路径或选片数据。
 

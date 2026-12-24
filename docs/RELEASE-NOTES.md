@@ -5,9 +5,9 @@
 - 加快部分 ARW、NEF、CR2 和 DNG 的解码。符合条件的 JPEG XL 压缩 DNG 可直接在内存中解码。Windows 独立显卡在资源允许时会沿翻片方向提前显影下一张。
 - 欢迎页和选片设置可检查 GitHub 正式版。默认每天自动检查一次，可关闭。确认下载并校验后，程序等到正常退出才开始更新。
 
-**首次升级**　使用 2.11.0 或更早版本的用户，请手动下载对应平台的安装包或压缩包。Windows 安装版请关闭 Adobe 应用后运行安装向导。便携版若需同步更新 Adobe 插件脚本，请使用完整发行包。
+**首次升级**　使用 2.11.0 或更早版本的 Windows 用户，请手动下载适合的安装包或便携包。Windows 安装版请关闭 Adobe 应用后运行安装向导。便携版若需同步更新 Adobe 插件脚本，请使用完整发行包。
 
-Windows x64 安装包未签名。macOS 提供 Apple Silicon（arm64）和 Intel（x86_64）两种版本，均采用 ad-hoc 签名。附件校验值见 SHA256SUMS.txt。
+本次提供 Windows x64 安装包（未签名）、便携版和源码包。macOS 用户请继续使用 [v2.11.0](https://github.com/zhuorantiancheng/FastCull/releases/tag/v2.11.0)。附件校验值见 SHA256SUMS.txt。
 
 ## FastCull 2.11.0 · 选片设置、对焦定位与 RAW 编辑
 
