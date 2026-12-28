@@ -4,7 +4,7 @@
 
 A fast RAW/JPEG photo culler with local RAW development, Adobe Bridge and Lightroom Classic integration. Windows installer and separate Apple Silicon / Intel macOS packages.
 
-[v2.12.0](https://github.com/zhuorantiancheng/FastCull/releases/tag/v2.12.0) 先发布 Windows x64 安装包和便携版。macOS 用户请下载 [v2.11.0](https://github.com/zhuorantiancheng/FastCull/releases/tag/v2.11.0) 的 Apple Silicon 或 Intel 包。macOS 的构建、安装和验证范围见 [macOS 说明](docs/MACOS.md)。下述安装包和快捷键说明针对 Windows。
+[v2.12.1](https://github.com/zhuorantiancheng/FastCull/releases/tag/v2.12.1) 提供 Windows x64 安装包和便携版。macOS 用户请下载 [v2.11.0](https://github.com/zhuorantiancheng/FastCull/releases/tag/v2.11.0) 的 Apple Silicon 或 Intel 包。macOS 的构建、安装和验证范围见 [macOS 说明](docs/MACOS.md)。下述安装包和快捷键说明针对 Windows。
 
 **软件更新**　从 2.12.0 起，欢迎页的「软件更新」和选片窗口左下角的齿轮都能检查 [GitHub 正式版](https://github.com/zhuorantiancheng/FastCull/releases/latest)。默认启动时后台检查，成功后 24 小时内不再自动请求。可关闭自动检查，随时手动检查。检查时仅请求发布清单，不上传照片、路径或选片数据。
 
@@ -13,6 +13,8 @@ A fast RAW/JPEG photo culler with local RAW development, Adobe Bridge and Lightr
 **Windows 图形后端**使用 DirectX 12，优先选择 NVIDIA GPU。主选片器、曝光预览和独立 RAW 编辑窗口均使用 DirectX。迁移与验证范围见 [RAW DirectX 记录](docs/diagnostics/RAW-DIRECTX-2026-11-02.md)，故障对照见 [NVIDIA 图形后端记录](docs/diagnostics/FASTCULL-NVIDIA-2026-11-02.md)。
 
 **相机配置与 macOS 适配**：未显式指定 XMP 配置时优先读取 DNG 内嵌配置，再回退机型对应的本机 DCP 或相机矩阵；保留实际来源提示。macOS 使用 Metal，并标记 sRGB 图层供系统颜色匹配。两个架构的发布构建与自动验证以同一版本标签的 Actions 为准，人工 Adobe 宿主验收范围见 [macOS 说明](docs/MACOS.md)。
+
+**按文件夹筛选**　在“文件夹”中选定目录后，星级、旗标、相机等筛选项的数量随之更新。“包含子文件夹”控制是否计入下级目录。切换目录或选择“全部照片”时，已选的筛选条件保持不变。
 
 **选片自动显影**先用相机内嵌 JPEG 快速显示，照片与元数据就绪后，通常停留 75 毫秒开始后台显影 RAW，快速翻片时延长到 160 毫秒。单张和对比视图在 RAW 就绪后原位替换，曝光快调沿用到独立编辑窗口。可在 **设置 → 选片预览** 关闭。
 

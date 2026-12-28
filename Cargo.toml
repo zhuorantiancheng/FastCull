@@ -1,6 +1,6 @@
 [package]
 name = "fastcull"
-version = "2.12.0"
+version = "2.12.1"
 edition = "2024"
 rust-version = "1.90"
 description = "Fast RAW/JPEG culler with Lightroom and Adobe Bridge integration"

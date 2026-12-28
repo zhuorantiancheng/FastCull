@@ -15,7 +15,7 @@
 
 return {
 
-    VERSION = { major = 2, minor = 12, revision = 0 },
+    VERSION = { major = 2, minor = 12, revision = 1 },
 
     LrSdkVersion = 9.0,
     LrSdkMinimumVersion = 6.0,

@@ -118,6 +118,14 @@ struct Photo {
     ms: f64,
 }
 impl Photo {
+    fn filter_row<'a>(&'a self, path: &'a std::path::Path) -> fastcull::filtering::Row<'a> {
+        fastcull::filtering::Row {
+            path,
+            values: &self.values,
+            capture: self.info.as_ref().map(|info| &info.capture),
+            indexed: self.capture_indexed || self.info.is_some(),
+        }
+    }
     fn apply_raw_saved(&mut self, values: Values, updates: Updates) {
         if updates.exposure.is_some() {
             self.exposure_edited = true;
@@ -219,6 +227,8 @@ pub struct App {
     thumbs: TextureCache,
     fast_thumbs: TextureCache,
     current: usize,
+    // Facets need the folder's photos before each field applies its own filter.
+    folder_scope: Vec<usize>,
     visible: Vec<usize>,
     filters: fastcull::filtering::Filters,
     filter_editor: crate::filter_ui::Editor,
@@ -443,6 +453,7 @@ impl App {
             // the cells on screen until the 200 px previews arrive.
             fast_thumbs: TextureCache::new(8 * 1024 * 1024, 1024),
             current: 0,
+            folder_scope: (0..count).collect(),
             visible: (0..count).collect(),
             filters: Default::default(),
             filter_editor: if test_tree {
@@ -676,24 +687,20 @@ impl App {
     }
     fn refilter(&mut self) {
         self.filter_editor.invalidate();
-        let visible: Vec<_> = self
-            .photos
-            .iter()
-            .enumerate()
-            .filter_map(|(i, p)| {
-                (self.folder_editor.allows(i)
-                    && self.filters.matches(
-                        &fastcull::filtering::Row {
-                            path: &self.paths[i],
-                            values: &p.values,
-                            capture: p.info.as_ref().map(|v| &v.capture),
-                            indexed: p.capture_indexed || p.info.is_some(),
-                        },
-                        None,
-                    ))
-                .then_some(i)
-            })
-            .collect();
+        self.folder_scope.clear();
+        let mut visible = Vec::new();
+        for (i, photo) in self.photos.iter().enumerate() {
+            if !self.folder_editor.allows(i) {
+                continue;
+            }
+            self.folder_scope.push(i);
+            if self
+                .filters
+                .matches(&photo.filter_row(&self.paths[i]), None)
+            {
+                visible.push(i);
+            }
+        }
         let changed = visible != self.visible;
         self.visible = visible;
         if self
@@ -4227,23 +4234,6 @@ impl eframe::App for App {
                 }
             });
         if self.filter_editor.open || self.folder_editor.open {
-            if self.filter_editor.open {
-                self.pool.start_index();
-            }
-            let rows: Vec<_> = self
-                .paths
-                .iter()
-                .zip(&self.photos)
-                .enumerate()
-                .filter(|(i, _)| !self.folder_editor.is_removed(*i))
-                .map(|(_, row)| row)
-                .map(|(path, p)| fastcull::filtering::Row {
-                    path,
-                    values: &p.values,
-                    capture: p.info.as_ref().map(|v| &v.capture),
-                    indexed: p.capture_indexed || p.info.is_some(),
-                })
-                .collect();
             egui::SidePanel::left("filters")
                 .default_width(260.)
                 .width_range(220.0..=360.0)
@@ -4263,13 +4253,19 @@ impl eframe::App for App {
                             .folder_editor
                             .show(ui, self.current, &self.visible, height)
                         {
-                            self.filter_dirty = true;
+                            self.refilter();
                         }
                         if self.filter_editor.open {
                             ui.separator();
                         }
                     }
                     if self.filter_editor.open {
+                        self.pool.start_index();
+                        let rows: Vec<_> = self
+                            .folder_scope
+                            .iter()
+                            .map(|&i| self.photos[i].filter_row(&self.paths[i]))
+                            .collect();
                         egui::ScrollArea::vertical()
                             .id_salt("metadata-filters")
                             .show(ui, |ui| {
@@ -5380,6 +5376,107 @@ mod tests {
         app.filters = Default::default();
         app.refilter();
         assert_eq!(app.visible, [0, 1]);
+    }
+    #[test]
+    fn rating_counts_follow_folder_selection_with_an_active_threshold() {
+        let dir = tempfile::tempdir().unwrap();
+        for (name, rating, flag) in [
+            ("上午/a.jpg", 0, None),
+            ("上午/b.jpg", 1, None),
+            ("上午/湖边/c.jpg", 5, Some("pick")),
+            ("下午/d.jpg", 3, None),
+        ] {
+            let path = dir.path().join(name);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(&path, include_bytes!("../tests/fixtures/tiny.jpg")).unwrap();
+            xmp::write(
+                &path,
+                &Updates {
+                    rating: Some(rating),
+                    flag: flag.map(str::to_owned),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        }
+        let paths = crate::bridge_list::expand(vec![dir.path().to_owned()]).unwrap();
+        let ctx = egui::Context::default();
+        let cc = eframe::CreationContext::_new_kittest(ctx.clone());
+        let mut app = App::new(&cc, paths);
+        app.filters.comparison = fastcull::filtering::Comparison::AtLeast;
+        ctx.style_mut(|style| style.animation_time = 0.);
+        let mut frame = eframe::Frame::_new_kittest();
+        let mut draw = |app: &mut App, events| {
+            let input = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1280., 900.))),
+                events,
+                ..Default::default()
+            };
+            ctx.run(input, |ctx| eframe::App::update(app, ctx, &mut frame))
+                .shapes
+                .into_iter()
+                .filter_map(|shape| match shape.shape {
+                    egui::Shape::Text(t) => {
+                        Some((t.galley.text().to_owned(), t.pos + t.galley.size() / 2.))
+                    }
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+        };
+        let deadline = Instant::now() + std::time::Duration::from_secs(5);
+        while app.photos.iter().any(|p| !p.loaded || !p.capture_indexed) {
+            assert!(Instant::now() < deadline, "photo metadata did not load");
+            draw(&mut app, vec![]);
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        let mut click = |app: &mut App, label: &str| {
+            let (_, pos) = draw(app, vec![])
+                .into_iter()
+                .find(|(text, _)| text == label)
+                .unwrap_or_else(|| panic!("missing control {label}"));
+            let mut events = vec![egui::Event::PointerMoved(pos)];
+            for pressed in [true, false] {
+                events.push(egui::Event::PointerButton {
+                    pos,
+                    button: egui::PointerButton::Primary,
+                    pressed,
+                    modifiers: egui::Modifiers::NONE,
+                });
+            }
+            draw(app, events);
+            draw(app, vec![])
+        };
+        let count = |texts: &[(String, Pos2)], label: &str| {
+            let i = texts
+                .iter()
+                .position(|(text, _)| text == label)
+                .unwrap_or_else(|| panic!("missing filter {label}"));
+            texts[i + 1].0.parse::<usize>().unwrap()
+        };
+        let counts = |texts: &[(String, Pos2)]| {
+            ["未评级 (0)", "1 星", "2 星", "3 星", "4 星", "5 星"].map(|label| count(texts, label))
+        };
+
+        assert_eq!(counts(&click(&mut app, "1 星")), [1, 1, 0, 1, 0, 1]);
+        click(&mut app, "文件夹");
+        click(&mut app, "上午");
+        assert_eq!(app.visible, [1, 2]);
+        assert_eq!(counts(&click(&mut app, "筛选")), [1, 1, 0, 0, 0, 1]);
+        let flags = click(&mut app, "旗标");
+        assert_eq!(count(&flags, "未标记"), 1);
+        assert_eq!(count(&flags, "拾取"), 1);
+        click(&mut app, "文件夹");
+        click(&mut app, "包含子文件夹");
+        let direct = click(&mut app, "筛选");
+        assert_eq!(counts(&direct), [1, 1, 0, 0, 0, 0]);
+        assert_eq!(count(&direct, "拾取"), 0);
+        click(&mut app, "文件夹");
+        click(&mut app, "下午");
+        assert_eq!(counts(&click(&mut app, "筛选")), [0, 0, 0, 1, 0, 0]);
+        click(&mut app, "文件夹");
+        click(&mut app, "全部照片   4");
+        assert_eq!(counts(&click(&mut app, "筛选")), [1, 1, 0, 1, 0, 1]);
+        assert_eq!(app.visible, [1, 2, 3]);
     }
     #[test]
     fn folder_search_and_multiple_selection_do_not_grade_or_close_photos() {
