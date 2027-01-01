@@ -152,6 +152,40 @@ fn decode_jpeg(
     let bytes = ArwInfo::read_jpeg(path, jpeg)?;
     decode_jpeg_bytes_with_geometry(&bytes, level, geometry)
 }
+
+/// Small, unrotated reference for the automatic RAW handoff. Do not trigger
+/// a second sensor decode or JPEG XL conversion to obtain a missing guide.
+#[cfg(any(windows, target_os = "macos"))]
+pub fn culling_guide(path: &Path) -> Option<(f32, Vec<f32>)> {
+    let dng = crate::formats::is_dng(path);
+    let info = if dng {
+        crate::dng::read(path)
+    } else {
+        ArwInfo::read(path)
+    }
+    .ok()?;
+    let reference = if dng { &info.jpeg } else { &info.preview };
+    let bytes = if reference.len > 0 {
+        ArwInfo::read_jpeg(path, reference).ok()?
+    } else if !dng && info.raw_size.is_some() {
+        crate::native_raw::preview_jpeg(path).ok()?
+    } else {
+        return None;
+    };
+    let p = decode_jpeg_bytes_with_geometry(&bytes, Level::Fit(1280), &mut |_| {}).ok()?;
+    if p.width < 640 || p.height < 400 {
+        return None;
+    }
+    let aspect = p.width as f32 / p.height as f32;
+    let p = resize_to(p, 768, 512, false).ok()?;
+    Some((
+        aspect,
+        p.rgba
+            .chunks_exact(4)
+            .map(|p| (0.25 * p[0] as f32 + 0.65 * p[1] as f32 + 0.10 * p[2] as f32) / 255.)
+            .collect(),
+    ))
+}
 #[cfg(test)]
 pub(crate) fn decode_jpeg_bytes(bytes: &[u8], level: Level) -> Result<Pixels> {
     decode_jpeg_bytes_with_geometry(bytes, level, &mut |_| {})

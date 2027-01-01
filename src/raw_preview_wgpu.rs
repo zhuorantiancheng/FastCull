@@ -143,6 +143,7 @@ pub struct Preview {
     prepared_recipe: super::PreparedRecipeTrace,
     state: egui_wgpu::RenderState,
     pipelines: OnceLock<Arc<Pipelines>>,
+    analysis: OnceLock<wgpu::ComputePipeline>,
     identity_curve: wgpu::Buffer,
     identity_look: wgpu::Buffer,
     error: Mutex<Option<String>>,
@@ -154,6 +155,7 @@ impl Preview {
         Arc::new(Self {
             prepared_recipe: Default::default(),
             pipelines: OnceLock::new(),
+            analysis: OnceLock::new(),
             identity_curve: buffer(
                 device,
                 bytemuck::cast_slice(&[0f32, 1.]),
@@ -217,6 +219,143 @@ impl Preview {
             recipe: image.recipe,
             state: Mutex::new(ImageState::Ready(gpu)),
         }))
+    }
+
+    /// Read only a small, fixed-size measurement grid on the culling worker.
+    /// Both resident and CPU-uploaded textures are in linear ProPhoto here.
+    pub fn cull_samples(&self, frame: &LinearTexture) -> Option<Vec<[f32; 2]>> {
+        let texture = match &*frame.state.lock().unwrap() {
+            ImageState::Ready(image) => image.texture.clone(),
+            _ => return None,
+        };
+        if frame.size[0] < 768 || frame.size[1] < 512 {
+            return None;
+        }
+        self.measure_texture(&texture, frame.size.map(|v| v as u32))
+    }
+
+    pub fn preview_guide(&self, id: egui::TextureId) -> Option<(f32, Vec<f32>)> {
+        // Release the renderer lock before submitting or waiting for GPU work.
+        let tex = self.state.renderer.read().texture(&id)?.texture.clone()?;
+        if tex.width() < 640 || tex.height() < 400 {
+            return None;
+        }
+        let samples = self.measure_texture(&tex, [tex.width(), tex.height()])?;
+        let guide = samples.into_iter().map(|[v, _]| v * v).collect();
+        Some((tex.width() as f32 / tex.height() as f32, guide))
+    }
+
+    fn measure_texture(
+        &self,
+        texture: &wgpu::Texture,
+        [width, height]: [u32; 2],
+    ) -> Option<Vec<[f32; 2]>> {
+        let device = &self.state.device;
+        let pipeline = self.analysis.get_or_init(|| {
+            let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+                label: Some("Culling luminance and noise"),
+                source: wgpu::ShaderSource::Wgsl(include_str!("cull_samples.wgsl").into()),
+            });
+            let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+                label: None,
+                entries: &[
+                    wgpu::BindGroupLayoutEntry {
+                        binding: 0,
+                        visibility: wgpu::ShaderStages::COMPUTE,
+                        ty: wgpu::BindingType::Texture {
+                            sample_type: wgpu::TextureSampleType::Float { filterable: false },
+                            view_dimension: wgpu::TextureViewDimension::D2,
+                            multisampled: false,
+                        },
+                        count: None,
+                    },
+                    buffer_layout(
+                        1,
+                        wgpu::BufferBindingType::Storage { read_only: false },
+                        wgpu::ShaderStages::COMPUTE,
+                    ),
+                    buffer_layout(
+                        2,
+                        wgpu::BufferBindingType::Uniform,
+                        wgpu::ShaderStages::COMPUTE,
+                    ),
+                ],
+            });
+            let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                label: None,
+                bind_group_layouts: &[&layout],
+                push_constant_ranges: &[],
+            });
+            device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+                label: None,
+                layout: Some(&layout),
+                module: &shader,
+                entry_point: Some("measure"),
+                compilation_options: Default::default(),
+                cache: None,
+            })
+        });
+        let size = 768 * 512 * 8;
+        let allocate = |usage| {
+            device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("Culling measurement grid"),
+                size,
+                usage,
+                mapped_at_creation: false,
+            })
+        };
+        let values = allocate(wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC);
+        let read = allocate(wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST);
+        let logical = buffer(
+            device,
+            bytemuck::cast_slice(&[width, height, 0, 0]),
+            wgpu::BufferUsages::UNIFORM,
+        );
+        let view = texture.create_view(&Default::default());
+        let group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: None,
+            layout: &pipeline.get_bind_group_layout(0),
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: wgpu::BindingResource::TextureView(&view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: values.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: logical.as_entire_binding(),
+                },
+            ],
+        });
+        let mut encoder = device.create_command_encoder(&Default::default());
+        {
+            let mut pass = encoder.begin_compute_pass(&Default::default());
+            pass.set_pipeline(pipeline);
+            pass.set_bind_group(0, &group, &[]);
+            pass.dispatch_workgroups(768 / 16, 512 / 8, 1);
+        }
+        encoder.copy_buffer_to_buffer(&values, 0, &read, 0, size);
+        let submission = self.state.queue.submit([encoder.finish()]);
+        let (send, recv) = std::sync::mpsc::sync_channel(1);
+        read.slice(..).map_async(wgpu::MapMode::Read, move |r| {
+            let _ = send.send(r);
+        });
+        device
+            .poll(wgpu::PollType::Wait {
+                submission_index: Some(submission),
+                timeout: Some(std::time::Duration::from_secs(10)),
+            })
+            .ok()?;
+        recv.recv_timeout(std::time::Duration::from_secs(1))
+            .ok()?
+            .ok()?;
+        fastcull::raw_trace::add_d2h(size);
+        let grid = bytemuck::cast_slice(&read.slice(..).get_mapped_range()).to_vec();
+        read.unmap();
+        Some(grid)
     }
     pub fn upload(self: &Arc<Self>, image: LinearImage) -> Arc<LinearTexture> {
         *self.error.lock().unwrap() = None;
@@ -498,7 +637,7 @@ fn image_resources(device: &wgpu::Device, texture: wgpu::Texture, recipe: &Recip
     }
 }
 
-type Parameters = [[f32; 4]; 11];
+type Parameters = [[f32; 4]; 12];
 fn parameters(
     canvas: egui::Rect,
     rect: egui::Rect,
@@ -584,6 +723,7 @@ fn parameters(
             })
             .unwrap_or([0.; 4]),
         [0.; 4],
+        settings.cull,
     ]
 }
 struct Draw {

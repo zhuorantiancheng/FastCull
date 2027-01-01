@@ -145,6 +145,19 @@ impl Geometry {
     }
 }
 impl Crop {
+    /// Some DNG previews already contain the developed crop. Only trust this
+    /// when the two aspect ratios distinguish it from the uncropped image.
+    pub fn matches_rendered_preview(self, original: Vec2, preview: Vec2) -> bool {
+        if !self.enabled || !self.valid() || original.min_elem() <= 0. || preview.min_elem() < 128.
+        {
+            return false;
+        }
+        let cropped = self.geometry(original, 1).rect.size();
+        let ratio = preview.x / preview.y;
+        cropped.min_elem() > 0.
+            && (ratio * original.y / original.x - 1.).abs() > 0.01
+            && (ratio * cropped.y / cropped.x - 1.).abs() < 0.005
+    }
     pub fn valid(self) -> bool {
         [self.left, self.top, self.right, self.bottom]
             .iter()

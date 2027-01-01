@@ -213,6 +213,81 @@ fn native_gpu_pixels_match_cpu_scene_and_jpeg_reference() {
             }
         })
         .collect();
+    // The auto-developed loupe has to remove noise in smooth patches without
+    // softening an in-focus transition. Exercise the real display shader.
+    let chart: Vec<_> = (0..64)
+        .map(|i| {
+            let v = match i {
+                0..=27 => 0.18 + ((i * 37 % 13) as f32 - 6.) * 0.003,
+                28..=30 => 0.18,
+                31 => 0.24,
+                32 => 0.38,
+                _ => 0.44,
+            };
+            [v, v, v, 1.]
+        })
+        .collect();
+    let recipe = Recipe::default();
+    let chart = upload_image(&device, &queue, [64, 1], &chart, &recipe).unwrap();
+    let draw = |cull| {
+        let s = Settings {
+            cull,
+            ..Default::default()
+        };
+        let params = parameters(rect, rect, uvs, s, &recipe, true, false);
+        render(&device, &queue, &pipelines, &chart, params, true)
+            .chunks_exact(4)
+            .map(|px| px[1] as f32)
+            .collect::<Vec<_>>()
+    };
+    let original = draw([0.; 4]);
+    let developed = draw([0., 0., 0., 0.016]);
+    let rms = |row: &[f32]| {
+        let flat = &row[2..26];
+        let mean = flat.iter().sum::<f32>() / flat.len() as f32;
+        (flat.iter().map(|v| (v - mean).powi(2)).sum::<f32>() / flat.len() as f32).sqrt()
+    };
+    assert!(
+        rms(&developed) < rms(&original) * 0.7,
+        "flat patch noise unchanged"
+    );
+    assert!(
+        developed[32] - developed[31] > original[32] - original[31],
+        "edge lost"
+    );
+    // A 4:1 reduction of a repeating two-light/two-dark pattern must have
+    // the same mean at every phase, including after a mirrored crop.
+    let bars: Vec<_> = (0..256 * 4)
+        .map(|i| {
+            let v = if (i + 1) % 4 < 2 { 0.1 } else { 0.3 };
+            [v, v, v, 1.]
+        })
+        .collect();
+    let bars = upload_image(&device, &queue, [256, 4], &bars, &recipe).unwrap();
+    let cull = Settings {
+        cull: [0., 0., 0., 0.004],
+        ..Default::default()
+    };
+    let expected = evaluate_scene([0.2; 3], cull, &recipe)[1] * 255.;
+    for phase in 0..4 {
+        let uv = uvs.map(|p| egui::pos2(1. - p.x + phase as f32 / 256., p.y));
+        let fitted = render(
+            &device,
+            &queue,
+            &pipelines,
+            &bars,
+            parameters(rect, rect, uv, cull, &recipe, true, false),
+            true,
+        );
+        assert!(
+            fitted
+                .chunks_exact(4)
+                .skip(2)
+                .take(60)
+                .all(|p| (p[1] as f32 - expected).abs() < 2.),
+            "fit aliased the source pattern at phase {phase}"
+        );
+    }
     let mut cases = 0;
     for encoding in 0..7 {
         let mut recipe = Recipe::default();
@@ -402,17 +477,28 @@ fn native_gpu_pixels_match_cpu_scene_and_jpeg_reference() {
     let mut padded = jpeg.clone();
     padded.resize(70, [1., 0., 1., 1.]);
     let packed = upload_image(&device, &queue, [10, 7], &padded, &recipe).unwrap();
-    for scene in [false, true] {
+    let target_format = wgpu::TextureFormat::Rgba8Unorm;
+    let renderer = egui_wgpu::Renderer::new(&device, target_format, Default::default());
+    let preview = Preview::new(&egui_wgpu::RenderState {
+        adapter: adapter.clone(),
+        available_adapters: vec![adapter],
+        device: device.clone(),
+        queue: queue.clone(),
+        target_format,
+        renderer: Arc::new(egui::epaint::mutex::RwLock::new(renderer)),
+    });
+    let grid = preview.measure_texture(&image.texture, [64, 1]).unwrap();
+    let unpacked = preview.measure_texture(&packed.texture, [64, 1]).unwrap();
+    assert_eq!(grid.len(), 768 * 512);
+    assert!(grid[0][0] > grid[767][0]);
+    assert!(grid == unpacked, "registration sampled packed row padding");
+    for (scene, settings) in [
+        (false, Settings::default()),
+        (true, Settings::default()),
+        (true, cull),
+    ] {
         for coords in [uvs, uvs.map(|p| egui::pos2(0.91 - p.x * 0.77, p.y))] {
-            let mut params = parameters(
-                rect,
-                rect,
-                coords,
-                Settings::default(),
-                &recipe,
-                scene,
-                false,
-            );
+            let mut params = parameters(rect, rect, coords, settings, &recipe, scene, false);
             let expected = render(&device, &queue, &pipelines, &image, params, scene);
             params[10] = [64., 1., 0., 0.];
             assert_eq!(

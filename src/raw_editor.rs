@@ -1479,6 +1479,7 @@ impl Editor {
                 / 100.
         });
         crate::raw_preview::Settings {
+            cull: [0.; 4],
             exposure: if self.linear_texture.is_some() {
                 exposure as f32
             } else {

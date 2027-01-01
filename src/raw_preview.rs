@@ -559,6 +559,9 @@ pub struct Settings {
     pub exposure: f32,
     pub basic: [f32; 7],
     pub wb: [f32; 3],
+    /// Culler only. Radial scale coefficients and measured RMS noise in sqrt(Y).
+    /// A zero noise value selects the unmodified editor/reference sampler.
+    pub cull: [f32; 4],
 }
 impl Default for Settings {
     fn default() -> Self {
@@ -566,6 +569,7 @@ impl Default for Settings {
             exposure: 0.,
             basic: [0.; 7],
             wb: [1.; 3],
+            cull: [0.; 4],
         }
     }
 }

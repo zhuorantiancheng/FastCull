@@ -12,6 +12,7 @@ struct Params {
     extra_look_dims: vec4<f32>,
     hue_sat_dims: vec4<f32>,
     packed_source: vec4<f32>,
+    cull: vec4<f32>,
 }
 @group(0) @binding(0) var image: texture_2d<f32>;
 @group(0) @binding(1) var<storage, read> curve: array<f32>;
@@ -181,9 +182,96 @@ fn boost_channel(v: f32, y: f32, gain: f32) -> f32 {
     let knee = 0.25 * room;
     return v + sign(delta) * (room - knee * knee / (knee + excess));
 }
+// The guide is used for coordinates only. Use sensor UVs here, after egui's
+// crop and orientation, so the radial centre never follows a pan or a crop.
+fn sensor_uv(uv: vec2<f32>) -> vec2<f32> {
+    let size = vec2<f32>(source_size());
+    let r = (uv - 0.5) * size;
+    let u = 4. * dot(r,r) / dot(size,size);
+    let shift = p.cull.x + u * (p.cull.y + u * p.cull.z);
+    return uv + (uv - 0.5) * shift;
+}
+
+// Catmull-Rom reconstruction for subpixel detail at native zoom.
+fn cubic_weight(t: f32) -> f32 {
+    let a = abs(t);
+    if a < 1. { return (1.5*a - 2.5)*a*a + 1.; }
+    let b = max(0.,2.-a);
+    return -0.5 * (a-1.) * b*b;
+}
+
+fn cull_sample(uv: vec2<f32>, footprint: f32) -> vec3<f32> {
+    let size = source_size();
+    let pos = uv * vec2<f32>(size) - 0.5;
+    let center = vec2<i32>(round(pos));
+    let weights = vec3<f32>(0.2880402,0.7118741,0.0000857);
+    let step = max(1., footprint / 4.);
+    let span = max(1.,footprint);
+    var inner = vec4<f32>(0.);
+    var cubic = 0.;
+    var coverage = 0.;
+    var stats = vec3<f32>(0.);
+    // Integrate the screen pixel's footprint when fitting. At 1:1 keep the
+    // original subpixel sample and use neighbours only for the detail mask.
+    for (var j = -2; j <= 2; j++) {
+        for (var i = -2; i <= 2; i++) {
+            let offset = vec2<f32>(f32(i), f32(j));
+            let xy = center + vec2<i32>(round(offset * step));
+            let value = source_texel(clamp(xy,vec2<i32>(0),size-1));
+            let d = vec2<f32>(xy) - pos;
+            let y = sqrt(max(0.,dot(value,weights)));
+            let weight = exp2(-0.42 * dot(d,d) / (step*step));
+            stats += vec3<f32>(y,y*y,1.) * weight;
+            let overlap = clamp((vec2<f32>(0.5 * span) - abs(d)) / step + 0.5,
+                                vec2<f32>(0.),vec2<f32>(1.));
+            let area = overlap.x * overlap.y;
+            if area > 0. {
+                inner += vec4<f32>(hue_sat(value),y) * area;
+                coverage += area;
+            }
+            cubic += y * cubic_weight(d.x) * cubic_weight(d.y);
+        }
+    }
+    inner /= max(coverage,0.001);
+    // Measure the high pass on the same side of the nonlinear HueSatMap
+    // as the local mean. A uniform colored surface must remain unchanged.
+    let y = inner.a;
+    let mean = stats.x / stats.z;
+    let variance = max(0.,stats.y / stats.z - mean*mean);
+    // Only sharpen real contrast. The lower bound keeps a nearly noiseless
+    // image from amplifying tiny gradients. Limit halos and near-black gain.
+    let noise = max(0.0015,p.cull.w);
+    let detail = smoothstep(1.1,2.45,sqrt(variance)/noise);
+    let native = 1. - smoothstep(1.,1.8,span);
+    var surround = mean;
+    if span > 1. {
+        // At fit zoom, use a wider support than the integrated display pixel.
+        var outer = 0.;
+        // Sampling just the centres of adjacent pixels aliases periodic
+        // subjects (feathers, blinds) back into the sharpening signal.
+        for (var i = 0; i < 16; i++) {
+            let dir = vec2<f32>(f32(i%4),f32(i/4)) - 1.5;
+            let xy = vec2<i32>(floor(pos + 0.5 + 0.5 * span * dir));
+            let value = source_texel(clamp(xy,vec2<i32>(0),size-1));
+            outer += sqrt(max(0.,dot(value,weights)));
+        }
+        surround = mix(mean,outer/16.,smoothstep(1.,3.5,span));
+    }
+    let sharp = (y-surround) * mix(0.55,1.0,native) + (cubic-y)*native;
+    let change = clamp(mix(0.92*(surround-y),sharp,detail),-0.033,0.033);
+    let ratio = clamp(1. + change / max(y,0.012),0.6,1.6);
+    return inner.rgb * (ratio*ratio);
+}
+
 @fragment fn fs_scene(in: Vertex) -> @location(0) vec4<f32> {
+    let uv = sensor_uv(in.uv);
+    let pixel = uv * vec2<f32>(source_size());
+    let footprint = max(length(dpdx(pixel)),length(dpdy(pixel)));
     if any(in.uv < vec2<f32>(0)) || any(in.uv > vec2<f32>(1)) { return vec4<f32>(0,0,0,1); }
-    var x = max(sample_image(in.uv) * p.wb_gain.w * p.wb_gain.xyz, vec3<f32>(0));
+    var source: vec3<f32>;
+    if p.cull.w > 0. { source = cull_sample(uv,footprint); }
+    else { source = sample_image(in.uv); }
+    var x = max(source * p.wb_gain.w * p.wb_gain.xyz, vec3<f32>(0));
     let weights = vec3<f32>(0.2880402,0.7118741,0.0000857);
     var y = dot(x,weights);
     if p.tone.x != 0.0 && y > 1e-9 { let n = 0.18*pow(y/0.18,exp2(p.tone.x*0.8)); x *= n/y; y=n; }

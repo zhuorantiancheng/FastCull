@@ -1541,7 +1541,28 @@ impl App {
                 }
             }
         }
-        self.scenes.update(ctx, renderer, &wanted, neighbor);
+        self.scenes.update(ctx, renderer, &wanted, neighbor, |i| {
+            self.fit
+                .items
+                .get(&i)
+                .or_else(|| self.full.items.get(&i))
+                .filter(|t| t.packed_source.is_none())
+                .map(|t| t.handle.clone())
+        });
+    }
+    fn loupe_full(&mut self, i: usize) -> Option<TextureHandle> {
+        // A DNG with only a small, lens-corrected preview may get an
+        // intermediate LibRaw rendering at 100%. Keep the original framing
+        // until the aligned RAW is ready. An error still allows the fallback.
+        #[cfg(any(windows, target_os = "macos"))]
+        if self.cull_raw_enabled()
+            && fastcull::formats::is_dng(&self.paths[i])
+            && self.fit.items.contains_key(&i)
+            && self.scenes.pending(i)
+        {
+            return None;
+        }
+        self.full.get(i)
     }
     fn has_detail(&self, i: usize) -> bool {
         self.full.items.contains_key(&i) || self.raw_full_size(i).is_some()
@@ -1556,7 +1577,12 @@ impl App {
         }
         None
     }
-    fn preview_for(&self, i: usize, _zoomed: bool) -> Option<PreviewDraw> {
+    fn preview_for(
+        &self,
+        i: usize,
+        _zoomed: bool,
+        shown: Option<egui::TextureId>,
+    ) -> Option<PreviewDraw> {
         let p = &self.photos[i];
         let renderer = self.exposure_preview.as_ref()?.clone();
         #[cfg(any(windows, target_os = "macos"))]
@@ -1571,7 +1597,14 @@ impl App {
             });
         }
         let ev = p.exposure_base.and(p.values.exposure).unwrap_or(0);
-        let packed_source = self.full.items.get(&i).and_then(|t| t.packed_source);
+        // A full-size panorama can be cached while the fitted DNG is still
+        // on screen. Only undo packing on the texture it belongs to.
+        let packed_source = self
+            .full
+            .items
+            .get(&i)
+            .filter(|t| Some(t.handle.id()) == shown)
+            .and_then(|t| t.packed_source);
         if ev == 0 && packed_source.is_none() {
             return None;
         }
@@ -1746,7 +1779,7 @@ impl App {
                 if view.zoom > 0. {
                     self.request(i, Level::Full);
                 }
-                let full = self.full.get(i);
+                let full = self.loupe_full(i);
                 let loaded_full = full.is_some() || self.raw_full_size(i).is_some();
                 let native = self.native_size(i);
                 let source = self.source_size(i, view.zoom > 0.);
@@ -1826,8 +1859,9 @@ impl App {
                         view.pan * native_size * actual_zoom / ctx.pixels_per_point(),
                         ctx.pixels_per_point(),
                         self.source_size(i, actual_zoom > 0.),
-                        self.preview_for(i, actual_zoom > 0.),
+                        self.preview_for(i, actual_zoom > 0., Some(t.id())),
                         self.photos[i].values.crop,
+                        fastcull::formats::is_dng(&self.paths[i]),
                     );
                     self.focus_overlay.paint(
                         &painter,
@@ -2467,9 +2501,6 @@ impl App {
         }
     }
     fn native_size(&self, i: usize) -> Option<Vec2> {
-        if let Some(size) = self.raw_full_size(i) {
-            return Some(size);
-        }
         self.full
             .items
             .get(&i)
@@ -2480,9 +2511,10 @@ impl App {
                 )
             })
             .or(self.photos[i].full_size)
+            .or_else(|| self.raw_full_size(i))
     }
     fn source_size(&self, i: usize, zoomed: bool) -> Option<Vec2> {
-        if zoomed || self.raw_full_size(i).is_some() {
+        if zoomed {
             // At 100%, actual decoded pixels remain authoritative.
             return self.native_size(i);
         }
@@ -2670,7 +2702,7 @@ impl App {
                         area,
                         backdrop,
                         uv,
-                        self.preview_for(self.current, false),
+                        self.preview_for(self.current, false, Some(t.id())),
                     );
                     editor.overlay(ui, &response, rect);
                 }
@@ -2740,7 +2772,7 @@ impl App {
         }
         let painter = ui.painter_at(rect);
         painter.rect_filled(rect, 0., crate::appearance::palette(ctx).canvas);
-        let full = self.full.get(self.current);
+        let full = self.loupe_full(self.current);
         let actual_full = full.is_some() || self.raw_full_size(self.current).is_some();
         let native = self.source_size(self.current, self.zoom);
         let texture = full
@@ -2767,8 +2799,9 @@ impl App {
                 self.pan * shown,
                 ctx.pixels_per_point(),
                 native,
-                self.preview_for(self.current, self.zoom),
+                self.preview_for(self.current, self.zoom, Some(t.id())),
                 self.photos[self.current].values.crop,
+                fastcull::formats::is_dng(&self.paths[self.current]),
             );
             self.focus_overlay.paint(
                 &painter,
@@ -2925,7 +2958,7 @@ impl App {
             }
             let expected =
                 self.photos[0].exposure_base.unwrap() + if step == 2 { 0 } else { 1_000_000 };
-            let draw = self.preview_for(0, self.zoom).unwrap();
+            let draw = self.preview_for(0, self.zoom, None).unwrap();
             assert!(draw.linear.is_some() && scene.texture.ready_for_display());
             assert_eq!(
                 draw.display.settings.exposure,
@@ -4408,6 +4441,7 @@ fn paint_image(
         native_size,
         None,
         crop,
+        false,
     )
 }
 fn preview_edge(size: Vec2, pixels_per_point: f32) -> u32 {
@@ -4428,6 +4462,7 @@ fn paint_adjusted(
     native_size: Option<Vec2>,
     preview: Option<PreviewDraw>,
     crop: Option<fastcull::crop::Crop>,
+    dng: bool,
 ) -> Rect {
     let original = native_size.unwrap_or_else(|| t.size_vec2());
     let crop = crop.unwrap_or_default();
@@ -4443,7 +4478,19 @@ fn paint_adjusted(
         pan.y.clamp(-extent.y, extent.y),
     );
     let rect = Rect::from_center_size(area.center() + pan, size * scale);
-    let source = crop.raw_uvs(original);
+    #[cfg(any(windows, target_os = "macos"))]
+    let linear = preview.as_ref().is_some_and(|p| p.linear.is_some());
+    #[cfg(not(any(windows, target_os = "macos")))]
+    let linear = false;
+    let logical = preview
+        .as_ref()
+        .and_then(|p| p.display.packed_source)
+        .map_or_else(|| t.size_vec2(), |[w, h]| Vec2::new(w as f32, h as f32));
+    let source = if dng && !linear && crop.matches_rendered_preview(original, logical) {
+        fastcull::crop::Crop::default().raw_uvs(original)
+    } else {
+        crop.raw_uvs(original)
+    };
     let uvs = fastcull::crop::order(orientation).map(|i| source[i]);
     paint_preview(painter, t, area, rect, uvs, preview);
     rect
@@ -4956,6 +5003,68 @@ fn run_session(paths: Vec<PathBuf>, session: Option<Arc<Session>>, bridge: bool)
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn dng_baked_and_uncropped_previews_show_the_same_area() {
+        let ctx = egui::Context::default();
+        let crop = fastcull::crop::Crop {
+            enabled: true,
+            left: 100_000,
+            top: 200_000,
+            right: 900_000,
+            bottom: 800_000,
+            angle: 0,
+        };
+        let original = Vec2::new(6000., 4000.);
+        for orientation in [1, 6, 8] {
+            for zoom in [0., 1.] {
+                let frame = |size, dng| {
+                    let image = ctx.load_texture(
+                        "dng",
+                        egui::ColorImage::filled(size, Color32::WHITE),
+                        TextureOptions::LINEAR,
+                    );
+                    let out = ctx.run(Default::default(), |ctx| {
+                        let area = Rect::from_min_size(Pos2::ZERO, Vec2::new(600., 400.));
+                        paint_adjusted(
+                            &ctx.debug_painter(),
+                            &image,
+                            area,
+                            orientation,
+                            zoom,
+                            Vec2::new(20., -5.),
+                            1.5,
+                            Some(original),
+                            None,
+                            Some(crop),
+                            dng,
+                        );
+                    });
+                    out.shapes
+                        .iter()
+                        .find_map(|s| match &s.shape {
+                            egui::Shape::Mesh(m) if m.texture_id == image.id() => {
+                                Some(m.vertices.clone())
+                            }
+                            _ => None,
+                        })
+                        .unwrap()
+                };
+                let baked = frame([640, 320], true);
+                let full = frame([600, 400], true);
+                let jpeg = frame([640, 320], false);
+                let indices = fastcull::crop::order(orientation);
+                for (j, i) in indices.into_iter().enumerate() {
+                    assert_eq!(baked[j].pos, full[j].pos);
+                    assert_eq!(
+                        baked[j].uv,
+                        fastcull::crop::Crop::default().raw_uvs(original)[i]
+                    );
+                    assert_eq!(full[j].uv, crop.raw_uvs(original)[i]);
+                    assert_eq!(jpeg[j].uv, full[j].uv);
+                }
+            }
+        }
+    }
     #[test]
     fn catalog_crop_overrides_stale_xmp_but_never_later_user_edits() {
         let catalog = crate::exposure::Baseline {

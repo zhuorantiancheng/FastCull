@@ -5,6 +5,8 @@ use crate::raw_preview::{LinearImage, LinearTexture, Preview, Settings};
 use anyhow::{Result, ensure};
 use eframe::egui;
 use fastcull::{local_raw, xmp};
+#[path = "cull_alignment.rs"]
+mod alignment;
 use std::{
     path::PathBuf,
     sync::{
@@ -64,7 +66,12 @@ fn apply_exposure(mut settings: Settings, exposure: Option<i32>) -> Settings {
     settings
 }
 
-fn develop(target: &Target, preview: &Preview, stop: &AtomicBool) -> Result<Scene> {
+fn develop(
+    target: &Target,
+    preview: &Preview,
+    stop: &AtomicBool,
+    guide: Option<egui::TextureId>,
+) -> Result<Scene> {
     let cancelled = || stop.load(Ordering::Acquire);
     let before = stamp(&target.path)?;
     let xmp_before = sidecar(&target.path)?;
@@ -85,7 +92,7 @@ fn develop(target: &Target, preview: &Preview, stop: &AtomicBool) -> Result<Scen
         "显影期间原片已更改"
     );
     let (image, _) = LinearImage::from_frame(rendered.frame);
-    let settings = apply_exposure(
+    let mut settings = apply_exposure(
         Settings {
             basic: xmp::BasicControl::ALL
                 .map(|c| values.basic.get(c).unwrap_or_default() as f32 / 100.),
@@ -94,6 +101,30 @@ fn develop(target: &Target, preview: &Preview, stop: &AtomicBool) -> Result<Scen
         values.exposure,
     );
     let texture = preview.prepare_linear(image).map_err(anyhow::Error::msg)?;
+    let started = Instant::now();
+    if !cancelled()
+        && let Some(samples) = preview.cull_samples(&texture)
+        && !cancelled()
+    {
+        let size = texture.size_vec2();
+        let reference = guide
+            .and_then(|id| preview.preview_guide(id))
+            .or_else(|| fastcull::imaging::culling_guide(&target.path));
+        ensure!(!cancelled(), "已切换照片");
+        let crop = values
+            .crop
+            .filter(|_| fastcull::formats::is_dng(&target.path));
+        settings.cull = alignment::measure(reference, size, crop, &samples);
+        log::info!(
+            "cull RAW radial_noise={:?} analysis_ms={:.2}",
+            settings.cull,
+            started.elapsed().as_secs_f64() * 1000.
+        );
+    }
+    ensure!(
+        !cancelled() && stamp(&target.path)? == before,
+        "显影已取消或原片已更改"
+    );
     Ok(Scene {
         texture,
         full: target.edge == 0,
@@ -131,6 +162,11 @@ pub struct Scenes {
     scrolling: bool,
 }
 impl Scenes {
+    pub fn pending(&self, index: usize) -> bool {
+        self.slots
+            .iter()
+            .any(|s| !s.speculative && s.target.index == index && s.result.is_none())
+    }
     pub fn neighbor_ready(&self, index: usize) -> bool {
         self.slots
             .iter()
@@ -293,6 +329,7 @@ impl Scenes {
         preview: &Arc<Preview>,
         wanted: &[Target],
         next: Option<Target>,
+        guide: impl FnOnce(usize) -> Option<egui::TextureHandle>,
     ) {
         let now = Instant::now();
         self.plan(wanted, next, now);
@@ -328,6 +365,9 @@ impl Scenes {
             speculative: slot.speculative,
         };
         let target = slot.target.clone();
+        // Keep egui's handle alive until the worker has submitted its read.
+        // Cache eviction can otherwise destroy the underlying GPU texture.
+        let reference = guide(target.index);
         let repaint = ctx.clone();
         let preview = preview.clone();
         log::info!(
@@ -340,7 +380,8 @@ impl Scenes {
         match std::thread::Builder::new()
             .name("cull-raw".into())
             .spawn(move || {
-                let result = develop(&target, &preview, &stop).map_err(|e| format!("{e:#}"));
+                let id = reference.as_ref().map(egui::TextureHandle::id);
+                let result = develop(&target, &preview, &stop, id).map_err(|e| format!("{e:#}"));
                 let _ = send.send(result);
                 repaint.request_repaint();
             }) {
