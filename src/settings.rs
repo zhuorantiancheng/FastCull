@@ -85,7 +85,7 @@ impl Settings {
                 self.disable_cull_raw = !enabled;
                 self.persist();
             }
-            ui.weak("先显示内嵌预览，再替换为本地 RAW 显影。曝光快调对两者都生效。");
+            ui.weak("先显示内嵌预览。RAW 显影就绪后，可调整曝光、高光和阴影。");
         }
         ui.separator();
         ui.strong("放大浏览");

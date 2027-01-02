@@ -941,6 +941,25 @@ class BridgeTests(unittest.TestCase):
             self.assertEqual(fields[-3:],['41732053686f74','-','-'])
         self.assertEqual(len(self.lua.globals().PATCHES),0)
 
+    def test_catalog_highlights_and_shadows_preserve_zero_and_ignore_legacy_fields(self):
+        raw = Path(self.tmp.name) / 'tones.ARW'
+        manifest = self.manifest(raw)
+        self.lua.execute("addPhoto(RAW,1,'Red',1)")
+        for settings, tail in (
+            ("Exposure2012=0.25,Highlights2012=0,Shadows2012=56", ['0', '56']),
+            ("ProcessVersion='15.4',Highlights2012=-100,Shadows2012=12.5", ['-100', '-']),
+            ("ProcessVersion='6.7',WhiteBalance='As Shot',Shadows2012=0", ['-', '0']),
+            ("ProcessVersion='5.7',Shadows=20,Highlights2012=51,Shadows2012=62", None),
+            ("ProcessVersion='6.0',Highlights2012=0,Shadows2012=0", None),
+        ):
+            self.lua.execute("PHOTOS[1].getDevelopSettings=function() return {"+settings+"} end;require('develop').start(CATALOG,'test-id',MANIFEST,{{path=RAW,photo=PHOTOS[1]}})")
+            fields = manifest.with_suffix('.exposure').read_text().splitlines()[0].split('\t')
+            self.assertEqual(len(fields), 14 if tail else 9, settings)
+            if tail:
+                self.assertEqual(fields[12:], tail, settings)
+                self.assertEqual(fields[9], '41732053686f74' if 'WhiteBalance' in settings else '-')
+        self.assertEqual(len(self.lua.globals().PATCHES), 0)
+
     def basic_fixture(self, *, fields=None, marks=(0,0,0,0,0,0,0,1)):
         fields=fields or {'Contrast2012':0,'Highlights2012':-23,'Shadows2012':44,
                           'Whites2012':-12,'Blacks2012':17,'Vibrance':0,'Saturation':-100}

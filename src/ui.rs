@@ -1,4 +1,6 @@
 use crate::cache::Pool;
+#[path = "cull_tone.rs"]
+mod cull_tone;
 use anyhow::Result;
 use eframe::egui::{self, Color32, Key, Pos2, Rect, Stroke, TextureHandle, TextureOptions, Vec2};
 #[cfg(test)]
@@ -105,7 +107,7 @@ struct Photo {
     full_size: Option<Vec2>,
     exposure_base: Option<i32>,
     exposure_delta: f64,
-    exposure_edited: bool,
+    local_tone: crate::exposure::ToneEdits,
     balance_edited: bool,
     info: Option<ArwInfo>,
     values: Values,
@@ -127,8 +129,8 @@ impl Photo {
         }
     }
     fn apply_raw_saved(&mut self, values: Values, updates: Updates) {
+        self.local_tone.record(&updates);
         if updates.exposure.is_some() {
-            self.exposure_edited = true;
             self.values.exposure = values.exposure;
             self.exposure_base = values.exposure;
             self.exposure_delta = 0.;
@@ -156,6 +158,12 @@ impl Photo {
         self.develop_loaded = true;
     }
     fn apply_develop_baseline(&mut self, baseline: crate::exposure::Baseline) {
+        if self.local_tone.highlights.is_none() && baseline.highlights.is_some() {
+            self.values.basic.highlights = baseline.highlights;
+        }
+        if self.local_tone.shadows.is_none() && baseline.shadows.is_some() {
+            self.values.basic.shadows = baseline.shadows;
+        }
         if !self.balance_edited
             && let Some(wb) = baseline.white_balance
         {
@@ -183,9 +191,6 @@ impl Photo {
         self.values
             .orientation
             .unwrap_or_else(|| self.info.as_ref().map_or(1, |i| i.orientation))
-    }
-    fn catalog_exposure(&self) -> Option<i32> {
-        self.values.exposure.filter(|_| self.exposure_edited)
     }
 }
 struct PreviewDraw {
@@ -738,11 +743,30 @@ impl App {
             return;
         }
         let saved_updates = u.clone();
+        #[cfg(any(windows, target_os = "macos"))]
+        let editing_scene =
+            (u.exposure.is_some() || !u.basic.empty()) && self.scenes.get(self.current).is_some();
+        #[cfg(any(windows, target_os = "macos"))]
+        let scene = self
+            .scenes
+            .before_save(self.current, &self.paths[self.current], &u);
+        #[cfg(any(windows, target_os = "macos"))]
+        if editing_scene && scene.is_none() {
+            // Re-read the baseline if an external editor saved during the click.
+            self.retry_current();
+            self.error = Some("原片或 XMP 已更改，本次快调未保存。重新加载后请再调整。".into());
+            return;
+        }
         match self.pool.write_xmp(self.current, &u) {
             Ok(_) => {
+                #[cfg(any(windows, target_os = "macos"))]
+                if let Some(scene) = scene {
+                    scene.saved_metadata(&self.paths[self.current], &u);
+                }
                 let photo = &mut self.photos[self.current];
                 photo.crop_edited |= u.crop.is_some();
                 photo.orientation_edited |= u.orientation.is_some();
+                photo.local_tone.record(&u);
                 let v = &mut photo.values;
                 if let Some(r) = u.rating {
                     v.rating = Some(r);
@@ -757,10 +781,9 @@ impl App {
                 if let Some(o) = u.orientation {
                     v.orientation = Some(o);
                 }
-                if let Some(e) = u.exposure {
-                    v.exposure = Some(e);
-                    photo.exposure_edited = true;
-                }
+                v.exposure = u.exposure.or(v.exposure);
+                v.basic.highlights = u.basic.highlights.or(v.basic.highlights);
+                v.basic.shadows = u.basic.shadows.or(v.basic.shadows);
                 if let Some(crop) = u.crop {
                     v.crop = Some(crop);
                 }
@@ -1337,7 +1360,7 @@ impl App {
         }
         // Leave warmed JPEGs in the bounded CPU queue when the RAW texture
         // already supplies native pixels, including both comparison panes.
-        full_indices.retain(|&i| self.raw_full_size(i).is_none());
+        full_indices.retain(|&i| !self.cached_full_raw(i));
         for slot in 0..16 {
             if slot > 0 && uploads_started.elapsed() >= std::time::Duration::from_millis(5) {
                 ctx.request_repaint();
@@ -1424,9 +1447,10 @@ impl App {
             return;
         }
         let cached = match level {
-            Level::Full => self.has_detail(i),
+            Level::Full => self.full.items.contains_key(&i) || self.cached_full_raw(i),
             Level::Fit(edge) => {
-                self.full.items.contains_key(&i)
+                self.raw_size(i, false).is_some()
+                    || self.full.items.contains_key(&i)
                     || (self.fit.items.contains_key(&i) && self.photos[i].fit_edge_loaded >= edge)
             }
             Level::FastThumb => self.fast_thumbs.items.contains_key(&i),
@@ -1445,6 +1469,10 @@ impl App {
     fn retry_current(&mut self) {
         #[cfg(any(windows, target_os = "macos"))]
         self.scenes.invalidate(self.current);
+        if self.session.is_none() {
+            self.photos[self.current].exposure_base = None;
+            self.photos[self.current].exposure_delta = 0.;
+        }
         self.photos[self.current].image_errors.clear();
         self.photos[self.current].metadata_error = None;
         self.photos[self.current].loaded = false;
@@ -1459,59 +1487,59 @@ impl App {
             && !self.settings.disable_cull_raw
             && self.exposure_preview.is_some()
     }
+    // receive() runs before update_scenes() on a navigation frame. Check
+    // hidden full-resolution results as well, but only for this exact key.
+    fn cached_full_raw(&self, _i: usize) -> bool {
+        #[cfg(any(windows, target_os = "macos"))]
+        if self.cull_raw_enabled() && self.photos[_i].loaded {
+            return self.scenes.ready(&self.cull_target(_i, 0));
+        }
+        false
+    }
+    #[cfg(any(windows, target_os = "macos"))]
+    fn cull_target(&self, index: usize, edge: u32) -> crate::cull_raw::Target {
+        crate::cull_raw::Target {
+            index,
+            path: self.paths[index].clone(),
+            balance: self.photos[index]
+                .values
+                .white_balance
+                .as_ref()
+                .and_then(|w| w.edit()),
+            edge,
+        }
+    }
     #[cfg(any(windows, target_os = "macos"))]
     fn update_scenes(&mut self, ctx: &egui::Context) {
         let Some(renderer) = &self.exposure_preview else {
             return;
         };
+        let enabled =
+            self.cull_raw_enabled() && !self.raw_windows.busy() && self.close_after_moves.is_none();
+        let cache_bytes = if enabled {
+            self.pool.raw_cache_budget(renderer.discrete_gpu())
+        } else {
+            0
+        };
         let mut wanted = Vec::new();
-        let mut neighbor = None;
-        if self.cull_raw_enabled()
-            && !self.grid
-            && !self.visible.is_empty()
-            && !self.raw_windows.busy()
-            && self.close_after_moves.is_none()
-        {
+        let mut neighbors = Vec::new();
+        if enabled && !self.grid && !self.visible.is_empty() {
             let other = self.compare.as_ref().map(|c| c.indices[1 - c.active]);
-            let next = if other.is_none()
-                && self.photo_job.is_none()
-                && !self.close_dialog
-                && self.pool.room_for_raw_neighbor()
-                && renderer.discrete_gpu()
-                && !std::env::var("FASTCULL_CULL_PREFETCH").is_ok_and(|v| v == "0")
-            {
-                self.navigation_target(self.direction)
-            } else {
-                None
-            };
-            let mut small_enough = false;
-            for i in std::iter::once(self.current).chain(other).chain(next) {
-                let speculative = next == Some(i);
+            let target = |i: usize, speculative: bool| {
                 let photo = &self.photos[i];
                 if self.moving(i)
                     || !photo.loaded
                     || photo.metadata_error.is_some()
                     || !crate::raw_editor::supported(&self.paths[i])
-                    || !(speculative
-                        || self.fit.items.contains_key(&i)
-                        || self.full.items.contains_key(&i))
                 {
-                    continue;
+                    return None;
                 }
                 let pixels = photo
                     .info
                     .as_ref()
                     .and_then(|m| m.image_size.or(m.raw_size))
-                    .map(|(w, h)| u64::from(w) * u64::from(h));
-                let fits = pixels.is_some_and(|n| (1..=36_000_000).contains(&n));
-                if i == self.current {
-                    small_enough = fits;
-                }
-                if speculative && !(small_enough && fits) {
-                    continue;
-                }
-                // Bound speculative development. For large originals only
-                // request full sensor resolution when explicitly zoomed in.
+                    .map(|(w, h)| u64::from(w) * u64::from(h))
+                    .unwrap_or(0);
                 let zoomed = self.compare.as_ref().map_or(self.zoom, |c| {
                     c.indices
                         .iter()
@@ -1521,34 +1549,67 @@ impl App {
                 let limit = if other.is_some() {
                     36_000_000
                 } else {
-                    60_000_000
+                    crate::cull_raw::FULL_LIMIT
                 };
-                let edge = if zoomed || pixels.is_some_and(|n| n > 0 && n <= limit) {
+                let edge = if zoomed || (1..=limit).contains(&pixels) {
                     0
                 } else {
                     4096
                 };
-                let target = crate::cull_raw::Target {
-                    index: i,
-                    path: self.paths[i].clone(),
-                    balance: photo.values.white_balance.as_ref().and_then(|w| w.edit()),
-                    edge,
-                };
-                if speculative {
-                    neighbor = Some(target);
-                } else {
-                    wanted.push(target);
+                let frame = self.cull_target(i, edge);
+                // Start a cold decode after the quick preview. A cached or
+                // in-flight RAW is independent of the JPEG cache lifetime.
+                (speculative
+                    || self.fit.items.contains_key(&i)
+                    || self.full.items.contains_key(&i)
+                    || self.scenes.ready(&frame)
+                    || self.scenes.running(&frame))
+                .then_some((frame, pixels))
+            };
+            let mut can_prefetch = false;
+            for i in std::iter::once(self.current).chain(other) {
+                if let Some((frame, pixels)) = target(i, false) {
+                    can_prefetch = frame.estimated_bytes(pixels).is_some();
+                    wanted.push(frame);
                 }
             }
+            if other.is_none()
+                && can_prefetch
+                && cache_bytes > 0
+                && self.photo_job.is_none()
+                && !self.close_dialog
+                && !std::env::var("FASTCULL_CULL_PREFETCH").is_ok_and(|v| v == "0")
+            {
+                neighbors = crate::cull_raw::preload_targets(
+                    &self.visible,
+                    self.current,
+                    self.direction,
+                    cache_bytes,
+                    |i| target(i, true),
+                );
+            }
         }
-        self.scenes.update(ctx, renderer, &wanted, neighbor, |i| {
-            self.fit
-                .items
-                .get(&i)
-                .or_else(|| self.full.items.get(&i))
-                .filter(|t| t.packed_source.is_none())
-                .map(|t| t.handle.clone())
-        });
+        self.scenes
+            .update(ctx, renderer, &wanted, &neighbors, cache_bytes, |i| {
+                self.fit
+                    .items
+                    .get(&i)
+                    .or_else(|| self.full.items.get(&i))
+                    .filter(|t| t.packed_source.is_none())
+                    .map(|t| t.handle.clone())
+            });
+        for i in self.scenes.take_changed() {
+            // Reload standalone metadata before recomputing the scene. An old
+            // exposure or WB would otherwise override the new XMP. Lightroom
+            // sessions keep their explicit catalog and local edit priority.
+            if self.session.is_none() {
+                let photo = &mut self.photos[i];
+                photo.loaded = false;
+                photo.exposure_base = None;
+                photo.exposure_delta = 0.;
+                self.pool.retry_metadata(i);
+            }
+        }
     }
     fn loupe_full(&mut self, i: usize) -> Option<TextureHandle> {
         // A DNG with only a small, lens-corrected preview may get an
@@ -1568,10 +1629,13 @@ impl App {
         self.full.items.contains_key(&i) || self.raw_full_size(i).is_some()
     }
     fn raw_full_size(&self, _index: usize) -> Option<Vec2> {
+        self.raw_size(_index, true)
+    }
+    fn raw_size(&self, _index: usize, _zoomed: bool) -> Option<Vec2> {
         #[cfg(any(windows, target_os = "macos"))]
         if self.cull_raw_enabled()
             && let Some(scene) = self.scenes.get(_index)
-            && scene.full
+            && (!_zoomed || scene.full)
         {
             return Some(scene.texture.size_vec2());
         }
@@ -1593,10 +1657,16 @@ impl App {
             return Some(PreviewDraw {
                 renderer,
                 linear: Some(scene.texture.clone()),
-                display: scene.display(p.values.exposure).into(),
+                display: scene.display(p.values.exposure, p.values.basic).into(),
             });
         }
-        let ev = p.exposure_base.and(p.values.exposure).unwrap_or(0);
+        // A camera preview is already tone-mapped. It is for navigation
+        // only, never a substitute for a RAW exposure or tone preview.
+        let ev = if fastcull::formats::is_jpeg(&self.paths[i]) {
+            p.exposure_base.and(p.values.exposure).unwrap_or(0)
+        } else {
+            0
+        };
         // A full-size panorama can be cached while the fitted DNG is still
         // on screen. Only undo packing on the texture it belongs to.
         let packed_source = self
@@ -1698,15 +1768,19 @@ impl App {
         let Some(base) = p.exposure_base else {
             return;
         };
-        let delta = p.exposure_delta + thirds as f64 / 3.;
-        let target =
-            ((base as f64 / 1_000_000. + delta).clamp(-5., 5.) * 1_000_000.).round() as i32;
+        let delta = if thirds == 0 {
+            -f64::from(base) / 1_000_000.
+        } else {
+            p.exposure_delta + f64::from(thirds) / 3.
+        };
+        let limit = self.exposure_limit().unwrap_or(5_000_000);
+        let target = ((base as f64 + delta * 1_000_000.).round() as i32).clamp(-limit, limit);
         self.save(Updates {
             exposure: Some(target),
             ..Default::default()
         });
         if self.photos[self.current].values.exposure == Some(target) {
-            self.photos[self.current].exposure_delta = if target.abs() == 5_000_000 {
+            self.photos[self.current].exposure_delta = if target.abs() == limit {
                 (target - base) as f64 / 1_000_000.
             } else {
                 delta
@@ -1787,7 +1861,11 @@ impl App {
                     .or_else(|| self.fit.get(i))
                     .or_else(|| self.thumbs.get(i))
                     .filter(|_| view.zoom <= 0. || native.is_some());
-                if let Some(t) = texture {
+                let t = texture.as_ref();
+                if let Some(pixels) = self
+                    .raw_size(i, view.zoom > 0.)
+                    .or_else(|| t.map(TextureHandle::size_vec2))
+                {
                     self.viewed.insert(i);
                     if response.clicked()
                         || response.drag_started()
@@ -1799,7 +1877,7 @@ impl App {
                     }
                     self.apply_auto_focus(i, area.size(), ctx);
                     view = self.compare.as_ref().unwrap().views[side];
-                    let size = self.displayed_size(i, source.unwrap_or_else(|| t.size_vec2()));
+                    let size = self.displayed_size(i, source.unwrap_or(pixels));
                     let native_size = size;
                     let fit_zoom = (area.width() / native_size.x)
                         .min(area.height() / native_size.y)
@@ -1852,14 +1930,14 @@ impl App {
                     let actual_zoom = view.zoom;
                     let screen = paint_adjusted(
                         &painter,
-                        &t,
+                        t,
                         area,
                         self.photos[i].orientation(),
                         actual_zoom,
                         view.pan * native_size * actual_zoom / ctx.pixels_per_point(),
                         ctx.pixels_per_point(),
-                        self.source_size(i, actual_zoom > 0.),
-                        self.preview_for(i, actual_zoom > 0., Some(t.id())),
+                        self.source_size(i, actual_zoom > 0.).unwrap_or(pixels),
+                        self.preview_for(i, actual_zoom > 0., t.map(TextureHandle::id)),
                         self.photos[i].values.crop,
                         fastcull::formats::is_dng(&self.paths[i]),
                     );
@@ -1868,7 +1946,7 @@ impl App {
                         &self.paths[i],
                         area,
                         screen,
-                        source.unwrap_or_else(|| t.size_vec2()),
+                        source.unwrap_or(pixels),
                         self.photos[i].orientation(),
                         self.photos[i].values.crop.unwrap_or_default(),
                     );
@@ -1933,14 +2011,19 @@ impl App {
         self.grid = false;
     }
     fn toolbar(&mut self, ui: &mut egui::Ui) {
+        // Keep navigation and adjustments within reach on wide displays.
+        let toolbar_width = ui.available_width().min(964.);
+        let inset = (ui.available_width() - toolbar_width) * 0.5;
         // Keep the photo canvas usable when the sidebar leaves a narrow viewport.
         if ui.available_width() < 600. {
             ui.spacing_mut().button_padding = Vec2::new(4., 2.);
-            ui.spacing_mut().item_spacing = Vec2::new(4., 4.);
+            ui.spacing_mut().item_spacing = Vec2::new(4., 2.);
             ui.spacing_mut().interact_size.y = 20.;
+        } else if toolbar_width < 960. {
+            ui.spacing_mut().button_padding.x = 5.;
+            ui.spacing_mut().item_spacing = Vec2::new(4., 5.);
+            ui.spacing_mut().interact_size.y = 26.;
         }
-        // Separate selection controls from viewing/develop controls. Each row
-        // allocates only its own height and wraps naturally on narrow windows.
         let enabled = !self.visible.is_empty()
             && self.photos[self.current].loaded
             && !self.moving(self.current);
@@ -1949,6 +2032,17 @@ impl App {
             .visible_selection(self.current, &self.visible);
         let batch = selection.len() > 1;
         ui.horizontal_wrapped(|ui| {
+            // Reserve enough room for all view and navigation buttons.
+            let navigation_width = if (730.0..820.0).contains(&toolbar_width) {
+                ui.spacing_mut().button_padding.x = 3.;
+                ui.spacing_mut().item_spacing.x = 2.;
+                296.
+            } else if toolbar_width < 960. {
+                334.
+            } else {
+                405.
+            };
+            ui.add_space(inset);
             for (label, value, hint) in [
                 ("拾取", "pick", "拾取（P）"),
                 ("拒绝", "reject", "拒绝 / 取消拒绝（X）"),
@@ -2109,8 +2203,11 @@ impl App {
                     }
                 });
             });
-        });
-        ui.horizontal_wrapped(|ui| {
+            if ui.available_size_before_wrap().x < navigation_width {
+                ui.end_row();
+            } else {
+                ui.separator();
+            }
             if ui
                 .add(egui::Button::new("单图 E").selected(!self.grid && self.compare.is_none()))
                 .on_hover_text("单图浏览（E）")
@@ -2172,48 +2269,8 @@ impl App {
                     self.set_zoom(!self.zoom);
                 }
             }
-            control_group(ui, 200., |ui| {
-                ui.label("曝光");
-                let baseline = self.photos[self.current].exposure_base;
-                let available = baseline.is_some() && enabled && self.exposure_preview.is_some();
-                let unavailable = baseline.is_none()
-                    && self.photos[self.current].loaded
-                    && !self.develop_pending(self.current);
-                let disabled_hint = if unavailable {
-                    "未收到有效曝光参数。请检查 Lightroom 中的自动曝光和处理版本，再从选片插件重新打开。"
-                } else if self.exposure_preview.is_none() {
-                    "当前没有可用的 GPU 曝光预览"
-                } else if baseline.is_none() {
-                    "正在读取曝光参数"
-                } else {
-                    "请先完成当前操作并选中照片"
-                };
-                for (label, thirds) in [("−1", -3), ("−⅓", -1), ("+⅓", 1), ("+1", 3)] {
-                    if ui
-                        .add_enabled(available, egui::Button::new(label).small())
-                        .on_hover_text("曝光快调同时用于快速预览和 RAW 显影。写回 LR 请同步选片会话。")
-                        .on_disabled_hover_text(disabled_hint)
-                        .clicked()
-                    {
-                        self.adjust_exposure(thirds);
-                    }
-                }
-                if self.visible.is_empty() {
-                    ui.weak("—");
-                } else if let Some(e) = self.photos[self.current]
-                    .values
-                    .exposure
-                    .or(baseline)
-                    .filter(|_| baseline.is_some())
-                {
-                    ui.monospace(format!("{:+.2}", e as f64 / 1_000_000.))
-                        .on_hover_text("曝光值（EV）");
-                } else {
-                    ui.weak(if unavailable { "不可用" } else { "等待参数" })
-                        .on_hover_text(disabled_hint);
-                }
-            });
         });
+        self.tone_controls(ui, enabled, toolbar_width);
     }
     fn cell(&mut self, ui: &mut egui::Ui, i: usize, size: Vec2, film: bool) {
         self.request(i, Level::Thumb);
@@ -2588,7 +2645,7 @@ impl App {
             self.paths[self.current].clone(),
             self.current,
             self.session.as_ref().and_then(|s| s.raw_settings_source()),
-            self.photos[self.current].catalog_exposure(),
+            self.photos[self.current].local_tone,
             ctx,
         );
         if self.raw_windows.busy() {
@@ -2676,11 +2733,12 @@ impl App {
                     ui.allocate_exact_size(ui.available_size(), egui::Sense::click_and_drag());
                 self.fit_edge = preview_edge(area.size(), ctx.pixels_per_point());
                 self.request(self.current, Level::Fit(self.fit_edge));
-                if let Some(t) = self
+                let texture = self
                     .full
                     .get(self.current)
-                    .or_else(|| self.fit.get(self.current))
-                {
+                    .or_else(|| self.fit.get(self.current));
+                let t = texture.as_ref();
+                if t.is_some() || self.raw_size(self.current, false).is_some() {
                     let display = editor.display();
                     let (s, c) = editor.geometry.angle.to_radians().sin_cos();
                     let bounds = Vec2::new(
@@ -2698,11 +2756,11 @@ impl App {
                     let painter = ui.painter_at(area);
                     paint_preview(
                         &painter,
-                        &t,
+                        t,
                         area,
                         backdrop,
                         uv,
-                        self.preview_for(self.current, false, Some(t.id())),
+                        self.preview_for(self.current, false, t.map(TextureHandle::id)),
                     );
                     editor.overlay(ui, &response, rect);
                 }
@@ -2779,7 +2837,11 @@ impl App {
             .or_else(|| self.fit.get(self.current))
             .or_else(|| self.thumbs.get(self.current))
             .filter(|_| !self.zoom || native.is_some());
-        if let Some(t) = texture {
+        let t = texture.as_ref();
+        if let Some(size) = self
+            .raw_size(self.current, self.zoom)
+            .or_else(|| t.map(TextureHandle::size_vec2))
+        {
             self.viewed.insert(self.current);
             if response.clicked() || response.drag_started() || response.dragged() {
                 self.pending_focus = None;
@@ -2788,18 +2850,18 @@ impl App {
             if self.zoom && response.dragged() {
                 self.move_view(response.drag_delta(), ctx.pixels_per_point());
             }
-            let shown = self.displayed_size(self.current, native.unwrap_or_else(|| t.size_vec2()))
-                / ctx.pixels_per_point();
+            let shown =
+                self.displayed_size(self.current, native.unwrap_or(size)) / ctx.pixels_per_point();
             let screen = paint_adjusted(
                 &painter,
-                &t,
+                t,
                 rect,
                 self.photos[self.current].orientation(),
                 if self.zoom { 1. } else { 0. },
                 self.pan * shown,
                 ctx.pixels_per_point(),
-                native,
-                self.preview_for(self.current, self.zoom, Some(t.id())),
+                native.unwrap_or(size),
+                self.preview_for(self.current, self.zoom, t.map(TextureHandle::id)),
                 self.photos[self.current].values.crop,
                 fastcull::formats::is_dng(&self.paths[self.current]),
             );
@@ -2808,7 +2870,7 @@ impl App {
                 &self.paths[self.current],
                 rect,
                 screen,
-                native.unwrap_or_else(|| t.size_vec2()),
+                native.unwrap_or(size),
                 self.photos[self.current].orientation(),
                 self.photos[self.current].values.crop.unwrap_or_default(),
             );
@@ -2833,7 +2895,7 @@ impl App {
                 && actual_full
                 && let Some(start) = self.zoom_started.take()
             {
-                let extent = native.unwrap_or_else(|| t.size_vec2());
+                let extent = native.unwrap_or(size);
                 log::info!(
                     "100% ready image={} latency_ms={:.1} texture={}x{}",
                     self.current,
@@ -3734,14 +3796,14 @@ fn close_confirmation<'a>(
                 }
             } else {
                 ui.label(egui::RichText::new(if !session {
-                "星级、旗标、颜色、曝光、裁切与旋转已保存到照片元数据。"
+                "星级、旗标、颜色、曝光、高光、阴影、裁切与旋转已保存到照片元数据。"
             } else if organizing {
                 "是否同步本次修改及文件整理计划到 Lightroom？"
             } else { "退出后自动同步本次全部修改到 Lightroom。" }).size(18.));
                 ui.label(
                 egui::RichText::new(if !session { "关闭后修改仍会保留。\n在其他软件中查看时，请刷新或重新读取照片元数据。" }
-                    else if organizing { "同步星级、旗标、颜色、曝光、裁切与旋转，并建立待整理分组。\n实际移动请在 LR 文件夹面板完成，保留原照片记录。" }
-                    else { "包含星级、旗标、颜色、曝光、裁切与旋转。\n只同步本次修改的字段，保留其他 LR 显影设置。" })
+                    else if organizing { "同步星级、旗标、颜色、曝光、高光、阴影、裁切与旋转，并建立待整理分组。\n实际移动请在 LR 文件夹面板完成，保留原照片记录。" }
+                    else { "包含星级、旗标、颜色、曝光、高光、阴影、裁切与旋转。\n只同步本次修改的字段，保留其他 LR 显影设置。" })
                     .size(14.)
                     .color(crate::appearance::palette(ctx).muted),
                 );
@@ -4331,7 +4393,7 @@ impl eframe::App for App {
             )
             .show(ctx, |ui| self.central(ui, ctx));
         if let Some(e) = self.exposure_preview.as_ref().and_then(|p| p.error()) {
-            self.error = Some(format!("曝光预览不可用，参数仍可保存：{e}"));
+            self.error = Some(format!("GPU 调光预览不可用：{e}"));
         }
         if self.folder_editor.dialogs(ctx) {
             self.filter_dirty = true;
@@ -4432,13 +4494,13 @@ fn paint_image(
 ) -> Rect {
     paint_adjusted(
         painter,
-        t,
+        Some(t),
         area,
         orientation,
         0.,
         Vec2::ZERO,
         1.,
-        native_size,
+        native_size.unwrap_or_else(|| t.size_vec2()),
         None,
         crop,
         false,
@@ -4453,18 +4515,17 @@ fn preview_edge(size: Vec2, pixels_per_point: f32) -> u32 {
 #[allow(clippy::too_many_arguments)]
 fn paint_adjusted(
     painter: &egui::Painter,
-    t: &TextureHandle,
+    t: Option<&TextureHandle>,
     area: Rect,
     orientation: u16,
     zoom: f32,
     pan: Vec2,
     ppp: f32,
-    native_size: Option<Vec2>,
+    original: Vec2,
     preview: Option<PreviewDraw>,
     crop: Option<fastcull::crop::Crop>,
     dng: bool,
 ) -> Rect {
-    let original = native_size.unwrap_or_else(|| t.size_vec2());
     let crop = crop.unwrap_or_default();
     let size = crop.geometry(original, orientation).rect.size();
     let scale = if zoom > 0. {
@@ -4485,7 +4546,10 @@ fn paint_adjusted(
     let logical = preview
         .as_ref()
         .and_then(|p| p.display.packed_source)
-        .map_or_else(|| t.size_vec2(), |[w, h]| Vec2::new(w as f32, h as f32));
+        .map_or_else(
+            || t.map_or(original, TextureHandle::size_vec2),
+            |[w, h]| Vec2::new(w as f32, h as f32),
+        );
     let source = if dng && !linear && crop.matches_rendered_preview(original, logical) {
         fastcull::crop::Crop::default().raw_uvs(original)
     } else {
@@ -4497,7 +4561,7 @@ fn paint_adjusted(
 }
 fn paint_preview(
     painter: &egui::Painter,
-    t: &TextureHandle,
+    t: Option<&TextureHandle>,
     area: Rect,
     rect: Rect,
     uvs: [Pos2; 4],
@@ -4511,6 +4575,7 @@ fn paint_preview(
             .paint_linear(painter, area, rect, scene.clone(), uvs, draw.display);
         return;
     }
+    let Some(t) = t else { return };
     if preview
         .as_ref()
         .is_none_or(|draw| draw.display.packed_source.is_none())
@@ -5000,6 +5065,10 @@ fn run_session(paths: Vec<PathBuf>, session: Option<Arc<Session>>, bridge: bool)
     result
 }
 
+#[cfg(all(test, windows))]
+#[path = "cull_cache_tests.rs"]
+mod cull_cache_tests;
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -5027,13 +5096,13 @@ mod tests {
                         let area = Rect::from_min_size(Pos2::ZERO, Vec2::new(600., 400.));
                         paint_adjusted(
                             &ctx.debug_painter(),
-                            &image,
+                            Some(&image),
                             area,
                             orientation,
                             zoom,
                             Vec2::new(20., -5.),
                             1.5,
-                            Some(original),
+                            original,
                             None,
                             Some(crop),
                             dng,
@@ -5079,6 +5148,7 @@ mod tests {
                 angle: 3000000,
             }),
             orientation: Some(6),
+            ..Default::default()
         };
         let mut photo = Photo::default();
         photo.apply_develop_baseline(catalog);
@@ -5098,6 +5168,75 @@ mod tests {
             ..Default::default()
         });
         assert_eq!(photo.values.crop, Some(Default::default()));
+    }
+    #[test]
+    fn cull_tone_catalog_baselines_and_reset_sync_only_edited_controls() {
+        let dir = tempfile::tempdir().unwrap();
+        let raw = dir.path().join("catalog.ARW");
+        std::fs::write(&raw, b"original RAW").unwrap();
+        let paths = vec![raw.clone()];
+        let manifest = dir.path().join("session.txt");
+        fastcull::handoff::Manifest::new("tone-import".into(), &paths)
+            .unwrap()
+            .write(&manifest)
+            .unwrap();
+        let session = Arc::new(Session::new(vec![state::Item {
+            path: raw.clone(),
+            updates: Updates::default(),
+        }]));
+        session.attach_manifest(manifest.clone()).unwrap();
+        std::fs::write(
+            manifest.with_extension("exposure"),
+            format!(
+                "{}\t500000\t1\t0\t0\t0\t1000000\t1000000\t0\t-\t-\t-\t-43\t32\nEND\n",
+                fastcull::handoff::encode(raw.to_str().unwrap())
+            ),
+        )
+        .unwrap();
+        let cc = eframe::CreationContext::_new_kittest(egui::Context::default());
+        let mut app = App::new_session(&cc, paths, Some(session));
+        app.photos[0].loaded = true;
+        let deadline = Instant::now() + std::time::Duration::from_secs(2);
+        while app.baselines.get(&raw).is_none() && Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        app.receive_develop();
+        let v = &app.photos[0].values;
+        assert_eq!(
+            (v.exposure, v.basic.highlights, v.basic.shadows),
+            (Some(500000), Some(-43), Some(32))
+        );
+        assert!(!raw.with_extension("xmp").exists());
+        let mut high = Updates::default();
+        high.basic.highlights = Some(0);
+        app.save(high);
+        assert!(app.error.is_none());
+        let disk = xmp::read(&raw).unwrap();
+        assert_eq!(disk.basic.highlights, Some(0));
+        assert_eq!(disk.basic.shadows, None);
+        assert_eq!(
+            fastcull::handoff::Manifest::read(&manifest)
+                .unwrap()
+                .entries[0]
+                .basic_revisions,
+            [0, 1, 0, 0, 0, 0, 0]
+        );
+        app.photos[0].apply_develop_baseline(app.baselines.get(&raw).unwrap());
+        let values = &app.photos[0].values;
+        assert_eq!(
+            (values.basic.highlights, values.basic.shadows),
+            (Some(0), Some(32))
+        );
+        let mut shadow = Updates::default();
+        shadow.basic.shadows = Some(61);
+        app.save(shadow);
+        let entry = fastcull::handoff::Manifest::read(&manifest)
+            .unwrap()
+            .entries
+            .remove(0);
+        assert_eq!(entry.basic_revisions, [0, 1, 2, 0, 0, 0, 0]);
+        assert_eq!(entry.revisions[3], 0);
+        assert_eq!(std::fs::read(raw).unwrap(), b"original RAW");
     }
     #[test]
     fn asynchronous_catalog_crop_waits_for_metadata_and_does_not_create_an_edit() {
@@ -6215,7 +6354,7 @@ mod tests {
             }
         }
     }
-    fn key_input(keys: &[Key]) -> egui::RawInput {
+    pub(super) fn key_input(keys: &[Key]) -> egui::RawInput {
         let mut input = egui::RawInput::default();
         for &key in keys {
             input.events.push(egui::Event::Key {

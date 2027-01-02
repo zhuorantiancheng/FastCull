@@ -4,7 +4,7 @@
 
 A fast RAW/JPEG photo culler with local RAW development, Adobe Bridge and Lightroom Classic integration. Windows installer and separate Apple Silicon / Intel macOS packages.
 
-[v2.12.2](https://github.com/zhuorantiancheng/FastCull/releases/tag/v2.12.2) 提供 Windows x64 安装包和便携版。macOS 用户请下载 [v2.11.0](https://github.com/zhuorantiancheng/FastCull/releases/tag/v2.11.0) 的 Apple Silicon 或 Intel 包。macOS 的构建、安装和验证范围见 [macOS 说明](docs/MACOS.md)。下述安装包和快捷键说明针对 Windows。
+[v2.12.3](https://github.com/zhuorantiancheng/FastCull/releases/tag/v2.12.3) 提供 Windows x64 安装包和便携版。macOS 用户请下载 [v2.11.0](https://github.com/zhuorantiancheng/FastCull/releases/tag/v2.11.0) 的 Apple Silicon 或 Intel 包。macOS 的构建、安装和验证范围见 [macOS 说明](docs/MACOS.md)。下述安装包和快捷键说明针对 Windows。
 
 **软件更新**　从 2.12.0 起，欢迎页的「软件更新」和选片窗口左下角的齿轮都能检查 [GitHub 正式版](https://github.com/zhuorantiancheng/FastCull/releases/latest)。默认启动时后台检查，成功后 24 小时内不再自动请求。可关闭自动检查，随时手动检查。检查时仅请求发布清单，不上传照片、路径或选片数据。
 
@@ -16,7 +16,7 @@ A fast RAW/JPEG photo culler with local RAW development, Adobe Bridge and Lightr
 
 **按文件夹筛选**　在“文件夹”中选定目录后，星级、旗标、相机等筛选项的数量随之更新。“包含子文件夹”控制是否计入下级目录。切换目录或选择“全部照片”时，已选的筛选条件保持不变。
 
-**选片自动显影**先用相机内嵌 JPEG 快速显示，照片与元数据就绪后，通常停留 75 毫秒开始后台显影 RAW，快速翻片时延长到 160 毫秒。单张和对比视图在 RAW 就绪后原位替换，曝光快调沿用到独立编辑窗口。可在 **设置 → 选片预览** 关闭。
+**选片自动显影**先显示相机内嵌 JPEG，照片和元数据就绪后通常停留 75 毫秒开始后台显影，快速翻片时延长到 160 毫秒。单张和对比视图等 RAW 就绪后原位替换，此时可在底栏调整 **RAW 曝光、高光和阴影**。可在 **设置 → 选片预览** 关闭自动显影。
 
 **独立 RAW 编辑窗口**：支持 ARW/NEF/CR2/DNG，编辑曝光、白平衡、七项基础调整、裁切与星级。配置文件下拉框列出照片实际内嵌项和本机机型匹配项；DNG 首次编辑默认 Adobe Color，已保存的选择继续保留。编辑期间锁定主选片器，关闭时自动保存 XMP，失败保留草稿。基本显影不依赖 Adobe 软件；Adobe Color 读取本机已安装的配置资源，运行时不需要启动 Photoshop。线性浮点预览使用 NVIDIA DirectX / macOS Metal；色调及滑块模型与 LR/ACR 仍有差异，蒙版等未支持设置保留在 XMP 中。见 [RAW 编辑说明](docs/RAW-EDITING.md)。
 
@@ -55,7 +55,7 @@ A fast RAW/JPEG photo culler with local RAW development, Adobe Bridge and Lightr
 - 在网格或底部缩略图条按住 **Ctrl/Cmd** 逐张多选，按住 **Shift** 选连续范围，**Ctrl/Cmd+A** 选中当前可见照片。点星级或按 **0–5** 可统一修改星级，**0** 清除星级。
 - 在 Bridge 和独立模式，按 **Delete** 或点击「标记删除」来切换待删除状态。退出时选「删除并关闭」，一次将所有已标记的照片及独有的 XMP／ACR 旁车移到系统回收站。Lightroom Classic 目录中的照片请在 Lightroom 中删除。
 - **外观**：在窗口顶部选择浅色模式、深色模式或跟随系统，即时切换并自动保存。欢迎页、选片、裁切和独立 RAW 编辑共用平面化样式；已打开的窗口会同步外观选择。
-- 支持星级、旗标、颜色及拍摄元数据筛选；支持曝光快速调整和双图独立/联动查看。
+- 支持按星级、旗标、颜色及拍摄元数据筛选，支持双图独立或联动查看。快调只作用于当前选中的照片。
 - 100% 查看支持点击位置放大，切图保留相对查看位置。
 - **T / 裁切**：自由与固定比例裁切、自定义比例预设、角度微调及 90° 旋转；编辑结果保存在 XMP，移动照片时一起携带。详见 [裁切说明](docs/CROPPING.md)。
 - **RAW 编辑**：在独立窗口调整曝光、白平衡、对比度、高光、阴影、白色、黑色、自然饱和度和饱和度；与选片一致，单击居中放大至 100%、再次单击返回适配，拖动平移；保留滚轮缩放和 F / Z 切换，放大时按需加载全尺寸。灰点吸管给出可微调的估计值，保存后可通过 XMP 与 LR/ACR 交换参数。
@@ -65,7 +65,7 @@ A fast RAW/JPEG photo culler with local RAW development, Adobe Bridge and Lightr
 - 退出时可确认同步评分。Bridge/独立版使用 RAW 旁车 XMP 或 JPEG 内嵌 XMP；LR 会话可将修改同步回目录。
 - Bridge/独立版可实际移动照片；LR 使用整理计划，由 LR 原生完成文件移动，以保留编辑历史、集合和虚拟副本。
 
-主选片窗口的快捷曝光预览基于内嵌 JPEG；独立 RAW 窗口使用 LibRaw 与本地 GPU 色调模型。保存编辑不重新编码 RAW 图像数据；DNG 的显影保存会更新其内嵌 XMP 及文件哈希。
+主窗口的 RAW 快调直接使用线性显影结果。选片底栏按曝光、高光、阴影分组，每组有四个按钮。曝光每次增减 ⅓ 或 1 EV，高光和阴影每次增减 10 或 30。点击组末的数值可单独归零。快调写入同名 XMP 旁车。独立 RAW 窗口保存 DNG 显影时还会更新其内嵌 XMP 及文件哈希。单独打开 JPEG 时仅提供 **JPEG 曝光**。
 
 ## 升级和卸载
 

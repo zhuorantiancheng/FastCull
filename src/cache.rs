@@ -599,8 +599,16 @@ impl Pool {
         loupe_offsets(budget, frame_bytes)
     }
     #[cfg(any(windows, target_os = "macos"))]
-    pub fn room_for_raw_neighbor(&self) -> bool {
-        self.queue.0.lock().unwrap().full_budget >= 512 * MIB
+    pub fn raw_cache_budget(&self, discrete: bool) -> usize {
+        // Only offscreen RAW pixels. The preview pool refreshes the host
+        // memory tier on navigation. Leave room for the visible frame(s).
+        let tier = self.queue.0.lock().unwrap().full_budget;
+        match (discrete, tier / MIB) {
+            (_, 0..=96) => 0,
+            (true, 512..) => 1536 * MIB,
+            (true, _) => 1024 * MIB,
+            (false, _) => 512 * MIB,
+        }
     }
     fn enqueue(&self, index: usize, level: Level, idle: bool) {
         let mut q = self.queue.0.lock().unwrap();

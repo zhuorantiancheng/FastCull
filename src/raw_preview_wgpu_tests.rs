@@ -228,6 +228,37 @@ fn native_gpu_pixels_match_cpu_scene_and_jpeg_reference() {
         })
         .collect();
     let recipe = Recipe::default();
+    // Two highlights that clip to the same display white must separate
+    // again with negative EV. This is impossible on a clipped JPEG.
+    let ramp: Vec<_> = (0..64)
+        .map(|i| {
+            let v = [0.018, 0.7, 1.2, 1.8][i / 16];
+            [v, v, v, 1.]
+        })
+        .collect();
+    let ramp = upload_image(&device, &queue, [64, 1], &ramp, &recipe).unwrap();
+    let tones = |exposure, high, shadow| {
+        let s = Settings {
+            exposure,
+            basic: [0., high, shadow, 0., 0., 0., 0.],
+            cull: [0., 0., 0., 0.004],
+            ..Default::default()
+        };
+        let params = parameters(rect, rect, uvs, s, &recipe, true, false);
+        let row = render(&device, &queue, &pipelines, &ramp, params, true);
+        [8, 24, 40, 56].map(|i| i32::from(row[i * 4 + 1]))
+    };
+    let base = tones(0., 0., 0.);
+    let darker = tones(-1., 0., 0.);
+    let high = tones(0., -1., 0.);
+    let shadow = tones(0., 0., 1.);
+    println!(
+        "linear ramp: base={base:?} EV-1={darker:?} highlights-100={high:?} shadows+100={shadow:?}"
+    );
+    assert!(base[2] >= 254 && base[3] >= 254 && darker[3] - darker[2] > 20);
+    assert!(darker[0] < base[0] && darker[1] < base[1]);
+    assert!(base[1] - high[1] > 20 && (base[0] - high[0]).abs() <= 2);
+    assert!(shadow[0] - base[0] > 10 && (shadow[1] - base[1]).abs() <= 6);
     let chart = upload_image(&device, &queue, [64, 1], &chart, &recipe).unwrap();
     let draw = |cull| {
         let s = Settings {
@@ -285,7 +316,8 @@ fn native_gpu_pixels_match_cpu_scene_and_jpeg_reference() {
                 .skip(2)
                 .take(60)
                 .all(|p| (p[1] as f32 - expected).abs() < 2.),
-            "fit aliased the source pattern at phase {phase}"
+            "fit aliased the source pattern at phase {phase}, expected {expected}, row {:?}",
+            fitted.chunks_exact(4).map(|px| px[1]).collect::<Vec<_>>()
         );
     }
     let mut cases = 0;

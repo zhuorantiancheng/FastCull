@@ -1,6 +1,6 @@
 //! Modeless RAW editor process and typed save receipts. Photo/Adobe I/O never
 //! runs on the culler's event thread. Only the parent owns LR session revisions.
-use crate::raw_editor::Prime;
+use crate::{exposure::ToneEdits, raw_editor::Prime};
 use anyhow::{Context, Result, ensure};
 use eframe::egui;
 use fastcull::{
@@ -27,7 +27,7 @@ pub struct Request {
     pub source: PathBuf,
     pub receipt: PathBuf,
     pub catalog: Option<(PathBuf, String)>,
-    catalog_exposure: Option<i32>,
+    local_tone: ToneEdits,
 }
 fn decode_path(text: &str) -> Result<PathBuf> {
     Ok(PathBuf::from(fastcull::handoff::decode(text)?))
@@ -43,7 +43,7 @@ impl Request {
             source: PathBuf::new(),
             receipt: PathBuf::new(),
             catalog: None,
-            catalog_exposure: None,
+            local_tone: ToneEdits::default(),
         }
     }
     fn write(&self, path: &Path) -> Result<()> {
@@ -53,14 +53,27 @@ impl Request {
             .map(|(p, id)| -> Result<_> { Ok((encode_path(p)?, fastcull::handoff::encode(id))) })
             .transpose()?
             .unwrap_or(("-".into(), "-".into()));
-        let (version, ev) = match self.catalog_exposure {
-            Some(value) => (2, format!("{value}\n")),
-            None => (1, String::new()),
+        let t = self.local_tone;
+        let (version, edits) = if t.highlights.is_some() || t.shadows.is_some() {
+            let field = |v: Option<i32>| v.map_or_else(|| "-".to_owned(), |v| v.to_string());
+            (
+                3,
+                format!(
+                    "{}\n{}\n{}\n",
+                    field(t.exposure),
+                    field(t.highlights),
+                    field(t.shadows)
+                ),
+            )
+        } else if let Some(ev) = t.exposure {
+            (2, format!("{ev}\n"))
+        } else {
+            (1, String::new())
         };
         fs::write(
             path,
             format!(
-                "FASTCULL_RAW_WINDOW_V{version}\n{}\n{}\n{mailbox}\n{id}\n{ev}",
+                "FASTCULL_RAW_WINDOW_V{version}\n{}\n{}\n{mailbox}\n{id}\n{edits}",
                 encode_path(&self.source)?,
                 encode_path(&self.receipt)?
             ),
@@ -71,19 +84,37 @@ impl Request {
         ensure!(fs::metadata(path)?.len() < 65536, "RAW 窗口请求过大");
         let text = fs::read_to_string(path)?;
         let lines: Vec<_> = text.lines().collect();
-        let catalog_exposure = match lines.as_slice() {
-            ["FASTCULL_RAW_WINDOW_V1", _, _, _, _] => None,
+        let field = |value: &str, limit: i32| -> Result<Option<i32>> {
+            if value == "-" {
+                return Ok(None);
+            }
+            let n = value.parse::<i32>()?;
+            ensure!((-limit..=limit).contains(&n), "选片色调参数超出范围");
+            Ok(Some(n))
+        };
+        let local_tone = match lines.as_slice() {
+            ["FASTCULL_RAW_WINDOW_V1", _, _, _, _] => ToneEdits::default(),
             ["FASTCULL_RAW_WINDOW_V2", _, _, mailbox, id, value]
+                if *mailbox != "-" && *id != "-" && *value != "-" =>
+            {
+                ToneEdits {
+                    exposure: field(value, 5_000_000)?,
+                    ..Default::default()
+                }
+            }
+            ["FASTCULL_RAW_WINDOW_V3", _, _, mailbox, id, ev, hi, lo]
                 if *mailbox != "-" && *id != "-" =>
             {
-                let ev = value.parse::<i32>()?;
-                ensure!((-5_000_000..=5_000_000).contains(&ev), "选片曝光超出范围");
-                Some(ev)
+                ToneEdits {
+                    exposure: field(ev, 5_000_000)?,
+                    highlights: field(hi, 100)?,
+                    shadows: field(lo, 100)?,
+                }
             }
             _ => anyhow::bail!("无效 RAW 窗口请求"),
         };
         let request = Self {
-            catalog_exposure,
+            local_tone,
             source: decode_path(lines[1])?,
             receipt: decode_path(lines[2])?,
             catalog: if lines[3] == "-" && lines[4] == "-" {
@@ -174,7 +205,7 @@ pub enum Event {
 struct Open {
     path: PathBuf,
     index: usize,
-    catalog_exposure: Option<i32>,
+    local_tone: ToneEdits,
     catalog: Option<(PathBuf, String)>,
     ctx: egui::Context,
     started: std::time::SystemTime,
@@ -207,7 +238,7 @@ impl Windows {
         path: PathBuf,
         index: usize,
         catalog: Option<(PathBuf, String)>,
-        catalog_exposure: Option<i32>,
+        local_tone: ToneEdits,
         ctx: &egui::Context,
     ) {
         if self.busy.swap(true, Ordering::AcqRel) {
@@ -224,7 +255,11 @@ impl Windows {
             .send(Message::Open(Open {
                 path,
                 index,
-                catalog_exposure: catalog_exposure.filter(|_| catalog.is_some()),
+                local_tone: if catalog.is_some() {
+                    local_tone
+                } else {
+                    ToneEdits::default()
+                },
                 catalog,
                 ctx: ctx.clone(),
                 started: std::time::SystemTime::now(),
@@ -387,7 +422,7 @@ fn launch(job: Open, server: &mut Option<Arc<Mutex<Child>>>) -> Result<Active> {
     let request = Request {
         source: std::path::absolute(job.path)?,
         receipt: directory.path().join("saved.txt"),
-        catalog_exposure: job.catalog_exposure,
+        local_tone: job.local_tone,
         catalog: job.catalog,
     };
     let input = directory.path().join("request.txt");
@@ -721,7 +756,7 @@ fn load(
     let ctx = ctx.clone();
     let source = request.source.clone();
     let catalog = request.catalog.clone();
-    let exposure = request.catalog_exposure;
+    let local_tone = request.local_tone;
     thread::Builder::new()
         .name("raw-window-load".into())
         .spawn(move || {
@@ -744,7 +779,7 @@ fn load(
                 None => crate::raw_editor::Editor::new(source, &ctx, gpu, catalog),
             }
             .map(|mut editor| {
-                editor.catalog_exposure = exposure;
+                editor.local_tone = local_tone;
                 editor
             })
             .map_err(|e| format!("{e:#}"));
@@ -1212,7 +1247,7 @@ mod tests {
             PathBuf::from("missing-photo-for-test.ARW"),
             0,
             None,
-            None,
+            ToneEdits::default(),
             &egui::Context::default(),
         );
         let deadline = std::time::Instant::now() + Duration::from_secs(3);
@@ -1301,7 +1336,7 @@ mod tests {
             source,
             receipt: directory.path().join("saved.txt"),
             catalog: None,
-            catalog_exposure: None,
+            local_tone: ToneEdits::default(),
         };
         (directory, request, session, manifest)
     }
@@ -1310,16 +1345,35 @@ mod tests {
         let (dir, mut request, _, _) = fixture();
         let path = dir.path().join("request.txt");
         request.write(&path).unwrap();
-        assert_eq!(Request::read(&path).unwrap().catalog_exposure, None);
+        assert_eq!(
+            Request::read(&path).unwrap().local_tone,
+            ToneEdits::default()
+        );
         request.catalog = Some((dir.path().join("lr"), "session".into()));
         for ev in [0, 1_333_333, -5_000_000, 5_000_000] {
-            request.catalog_exposure = Some(ev);
+            request.local_tone.exposure = Some(ev);
             request.write(&path).unwrap();
             let received = Request::read(&path).unwrap();
-            assert_eq!(received.catalog_exposure, Some(ev));
+            assert_eq!(received.local_tone.exposure, Some(ev));
             assert_eq!(received.catalog, request.catalog);
         }
-        request.catalog_exposure = Some(5_000_001);
+        request.local_tone.exposure = Some(5_000_001);
+        request.write(&path).unwrap();
+        assert!(Request::read(&path).is_err());
+        for (ev, hi, lo) in [
+            (None, Some(0), None),
+            (Some(0), None, Some(100)),
+            (Some(-500000), Some(-100), Some(40)),
+        ] {
+            request.local_tone = ToneEdits {
+                exposure: ev,
+                highlights: hi,
+                shadows: lo,
+            };
+            request.write(&path).unwrap();
+            assert_eq!(Request::read(&path).unwrap().local_tone, request.local_tone);
+        }
+        request.local_tone.shadows = Some(101);
         request.write(&path).unwrap();
         assert!(Request::read(&path).is_err());
     }
@@ -1515,7 +1569,7 @@ mod tests {
                 source: parent.path().join("photo.ARW"),
                 receipt: path.join("saved.txt"),
                 catalog: None,
-                catalog_exposure: None,
+                local_tone: ToneEdits::default(),
             },
             index: 0,
             directory: Some(directory),

@@ -883,7 +883,7 @@ pub struct Editor {
     source_orientation: Option<u16>,
     render_source: PathBuf,
     render_packet: String,
-    pub(crate) catalog_exposure: Option<i32>,
+    pub(crate) local_tone: crate::exposure::ToneEdits,
     preparing: bool,
     ready: bool,
     exposure: f64,
@@ -1004,7 +1004,7 @@ impl Editor {
             path,
             render_source: PathBuf::new(),
             render_packet: packet.clone().unwrap_or_else(xmp::template),
-            catalog_exposure: None,
+            local_tone: Default::default(),
             preparing: catalog.is_some(),
             ready: catalog.is_none(),
             exposure: initial_exposure,
@@ -1579,18 +1579,12 @@ impl Editor {
                                     self.packet.as_deref().unwrap_or(&xmp::template()),
                                     &packet,
                                 )?;
-                                // A catalog export may predate a successful culling
-                                // edit. Rebase that absolute EV, including a reset to
-                                // zero, so opening the editor isn't itself an edit.
-                                if let Some(ev) = self.catalog_exposure {
-                                    merged = xmp::patch(
-                                        &merged,
-                                        &Updates {
-                                            exposure: Some(ev),
-                                            ..Default::default()
-                                        },
-                                    )?;
-                                    values.exposure = Some(ev);
+                                // Rebase only successfully saved local edits, so a
+                                // stale catalog export cannot undo a reset to zero.
+                                let overrides = self.local_tone.updates();
+                                if !overrides.empty() {
+                                    merged = xmp::patch(&merged, &overrides)?;
+                                    self.local_tone.apply(&mut values);
                                 }
                                 if self.source_orientation.is_none()
                                     && let Some(orientation) = values.orientation
@@ -3614,16 +3608,27 @@ mod tests {
         (directory, ctx, editor, send)
     }
     #[test]
-    fn cull_raw_exposure_overrides_a_stale_catalog_only_after_a_local_edit() {
-        for ev in [Some(1_333_333), Some(0), None] {
+    fn cull_tone_overrides_a_stale_catalog_only_for_locally_edited_fields() {
+        for (ev, highlights, shadows) in [
+            (Some(1_333_333), Some(0), None),
+            (Some(0), None, Some(75)),
+            (None, Some(-57), Some(0)),
+            (None, None, None),
+        ] {
             let (_dir, ctx, mut editor, send) = idle_preload_fixture(Vec2::new(6., 4.));
-            editor.catalog_exposure = ev;
+            editor.local_tone = crate::exposure::ToneEdits {
+                exposure: ev,
+                highlights,
+                shadows,
+            };
             let packet = xmp::patch(
                 &xmp::template(),
                 &Updates {
                     exposure: Some(-700_000),
                     basic: BasicAdjustments {
                         contrast: Some(22),
+                        highlights: Some(17),
+                        shadows: Some(-23),
                         ..Default::default()
                     },
                     ..Default::default()
@@ -3643,6 +3648,10 @@ mod tests {
             let merged = xmp::parse_values(&editor.render_packet).unwrap();
             assert_eq!(merged.exposure, Some(expected));
             assert_eq!(merged.basic.contrast, Some(22));
+            assert_eq!(merged.basic.highlights, highlights.or(Some(17)));
+            assert_eq!(merged.basic.shadows, shadows.or(Some(-23)));
+            assert_eq!(editor.original.basic, merged.basic);
+            assert!(editor.updates().unwrap().basic.empty());
         }
     }
     #[test]

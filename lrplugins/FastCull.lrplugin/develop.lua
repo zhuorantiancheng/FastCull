@@ -12,8 +12,14 @@ local function number(value, low, high)
     end
     return '-'
 end
+local function tone(value)
+    if type(value)=='number' and value%1==0 and value>=-100 and value<=100 then
+        return string.format('%.0f',value)
+    end
+    return '-'
+end
 local function baseline(settings)
-    local key,limit=Edits.exposureParameters(settings)
+    local key,limit,legacy=Edits.exposureParameters(settings)
     local fields={key and number(settings[key],-limit,limit) or '-','-','-','-','-','-','-','-'}
     for n,code in ipairs({'AB','BA','CD','DC','CB','BC','AD','DA'}) do
         if settings.orientation==code then fields[2]=tostring(n) end
@@ -32,8 +38,7 @@ local function baseline(settings)
         fields[8]=number(settings.CropAngle or 0,-45,45)
         if complete and fields[8]~='-' then fields[3]='1' end
     end
-    -- White balance is one atomic field. Never substitute a made-up As Shot
-    -- temperature, and keep the legacy row when the SDK has no editable WB.
+    -- White balance is one atomic field. Never invent an As Shot temperature.
     if settings.WhiteBalance=='As Shot' then
         fields[9]=hex('As Shot');fields[10]='-';fields[11]='-'
     elseif settings.WhiteBalance=='Custom' then
@@ -42,6 +47,13 @@ local function baseline(settings)
            type(tint)=='number' and tint%1==0 and tint>= -150 and tint<=150 then
             fields[9]=hex('Custom');fields[10]=string.format('%.0f',temperature);fields[11]=string.format('%.0f',tint)
         end
+    end
+    -- Legacy Shadows controls the black point, not Shadows2012. Leave the
+    -- old row shape intact if the SDK didn't report modern tone controls.
+    if key and not legacy and (settings.Highlights2012~=nil or settings.Shadows2012~=nil) then
+        if not fields[9] then fields[9],fields[10],fields[11]='-','-','-' end
+        fields[12]=tone(settings.Highlights2012)
+        fields[13]=tone(settings.Shadows2012)
     end
     return table.concat(fields,'\t')
 end

@@ -1,4 +1,5 @@
 //! Nonblocking LR develop baseline mailbox. Failed/missing settings stay disabled.
+use fastcull::xmp::{BasicAdjustments, Updates, Values};
 use std::{
     collections::HashMap,
     path::PathBuf,
@@ -16,13 +17,47 @@ pub struct Baselines {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Baseline {
     pub exposure: Option<i32>,
+    pub highlights: Option<i32>,
+    pub shadows: Option<i32>,
     pub crop: Option<fastcull::crop::Crop>,
     pub orientation: Option<u16>,
     pub white_balance: Option<fastcull::xmp::WhiteBalance>,
 }
+
+/// Only successful local writes should supersede a late Lightroom export.
+/// Keep zero distinct from a field the user never touched.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ToneEdits {
+    pub exposure: Option<i32>,
+    pub highlights: Option<i32>,
+    pub shadows: Option<i32>,
+}
+impl ToneEdits {
+    pub fn record(&mut self, edits: &Updates) {
+        self.exposure = edits.exposure.or(self.exposure);
+        self.highlights = edits.basic.highlights.or(self.highlights);
+        self.shadows = edits.basic.shadows.or(self.shadows);
+    }
+    pub fn apply(self, values: &mut Values) {
+        values.exposure = self.exposure.or(values.exposure);
+        values.basic.highlights = self.highlights.or(values.basic.highlights);
+        values.basic.shadows = self.shadows.or(values.basic.shadows);
+    }
+    pub fn updates(self) -> Updates {
+        Updates {
+            exposure: self.exposure,
+            basic: BasicAdjustments {
+                highlights: self.highlights,
+                shadows: self.shadows,
+                ..Default::default()
+            },
+            ..Default::default()
+        }
+    }
+}
 fn parse_row(line: &str) -> Option<(PathBuf, Baseline)> {
     let fields: Vec<_> = line.trim_end_matches(['\r', '\n']).split('\t').collect();
-    if !matches!(fields.len(), 2 | 9 | 12) {
+    if !matches!(fields.len(), 2 | 9 | 12 | 14) {
         return None;
     }
     let path = PathBuf::from(fastcull::handoff::decode(fields[0]).ok()?);
@@ -54,7 +89,7 @@ fn parse_row(line: &str) -> Option<(PathBuf, Baseline)> {
             _ => None,
         };
     }
-    if fields.len() == 12 {
+    if fields.len() >= 12 {
         let mode = fastcull::handoff::decode(fields[9]).ok();
         value.white_balance = match mode.as_deref() {
             Some("As Shot") => Some(fastcull::xmp::WhiteBalance::AsShot),
@@ -69,6 +104,11 @@ fn parse_row(line: &str) -> Option<(PathBuf, Baseline)> {
                 .filter(|wb| wb.valid()),
             _ => None,
         };
+    }
+    if fields.len() == 14 {
+        let tone = |s: &str| s.parse::<i32>().ok().filter(|n| (-100..=100).contains(n));
+        value.highlights = tone(fields[12]);
+        value.shadows = tone(fields[13]);
     }
     Some((path, value))
 }
@@ -119,6 +159,22 @@ impl Drop for Baselines {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn catalog_tone_fields_are_independent_and_keep_explicit_zero() {
+        let prefix = "61\t-500000\t6\t0\t0\t0\t1000000\t1000000\t0\t41732053686f74\t-\t-";
+        for (tail, highlights, shadows) in [
+            ("-84\t0", Some(-84), Some(0)),
+            ("101\t63", None, Some(63)),
+            ("0\t-", Some(0), None),
+            ("-\t-101", None, None),
+        ] {
+            let (_, b) = parse_row(&format!("{prefix}\t{tail}")).unwrap();
+            assert_eq!((b.highlights, b.shadows), (highlights, shadows));
+            assert_eq!(b.exposure, Some(-500_000));
+            assert_eq!(b.white_balance, Some(fastcull::xmp::WhiteBalance::AsShot));
+        }
+        assert!(parse_row(&format!("{prefix}\t-10")).is_none());
+    }
     #[test]
     fn wb_baseline_is_atomic_and_never_invents_as_shot_parameters() {
         use fastcull::xmp::WhiteBalance;

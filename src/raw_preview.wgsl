@@ -267,10 +267,13 @@ fn cull_sample(uv: vec2<f32>, footprint: f32) -> vec3<f32> {
     let uv = sensor_uv(in.uv);
     let pixel = uv * vec2<f32>(source_size());
     let footprint = max(length(dpdx(pixel)),length(dpdy(pixel)));
-    if any(in.uv < vec2<f32>(0)) || any(in.uv > vec2<f32>(1)) { return vec4<f32>(0,0,0,1); }
     var source: vec3<f32>;
     if p.cull.w > 0. { source = cull_sample(uv,footprint); }
     else { source = sample_image(in.uv); }
+    // Consume the derivatives before clipping. An early return can cause
+    // optimized DX12 shaders to lose the footprint at the viewport edge.
+    // Both samplers clamp their texel reads, including for cropped corners.
+    if any(in.uv < vec2<f32>(0)) || any(in.uv > vec2<f32>(1)) { return vec4<f32>(0,0,0,1); }
     var x = max(source * p.wb_gain.w * p.wb_gain.xyz, vec3<f32>(0));
     let weights = vec3<f32>(0.2880402,0.7118741,0.0000857);
     var y = dot(x,weights);

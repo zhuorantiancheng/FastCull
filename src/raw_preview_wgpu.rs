@@ -137,6 +137,10 @@ impl LinearTexture {
     pub fn size_vec2(&self) -> egui::Vec2 {
         egui::vec2(self.size[0] as f32, self.size[1] as f32)
     }
+    pub fn pixel_bytes(&self) -> usize {
+        // Both the resident and CPU upload paths use RGBA32Float.
+        self.size[0] * self.size[1] * std::mem::size_of::<[f32; 4]>()
+    }
 }
 
 pub struct Preview {
